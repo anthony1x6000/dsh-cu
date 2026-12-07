@@ -39,7 +39,8 @@ fi
 fail=0
 # Any unexpected exit (set -e) is a failure, never a silent pass.
 trap 'rc=$?; [ "$rc" -ne 0 ] && fail=1; echo "$fail" > "$OUT/result"' EXIT
-export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland NO_AT_BRIDGE=0 GTK_A11Y=atspi
+# No GPU in CI: GTK draws with cairo instead of GL.
+export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland NO_AT_BRIDGE=0 GTK_A11Y=atspi GSK_RENDERER=cairo
 export DSH_CU_SCREENSHOT_DIR="$OUT/shots" DSH_CU_STATE_DIR="$OUT/state"
 mkdir -p "$DSH_CU_SCREENSHOT_DIR"
 echo "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset}" | tee "$OUT/summary.txt"
@@ -47,9 +48,10 @@ echo "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset}" | tee "$OUT/summary.txt"
 echo "== integration.py (strict)" | tee -a "$OUT/summary.txt"
 python3 "$ROOT/tests/ci/echo_app.py" > "$OUT/echo-integration.log" 2>&1 &
 echo_pid=$!
-BRIDGE="$ROOT/bin/dsh-cu-bridge" python3 - <<'EOF'
+if ! BRIDGE="$ROOT/bin/dsh-cu-bridge" python3 - <<'EOF'
 import json, os, subprocess, sys, time
 deadline = time.monotonic() + 30
+out = ""
 while time.monotonic() < deadline:
     out = subprocess.run([os.environ["BRIDGE"], "window.list", "{}"], capture_output=True, text=True).stdout
     try:
@@ -58,8 +60,12 @@ while time.monotonic() < deadline:
     except Exception:
         pass
     time.sleep(0.5)
-sys.exit("echo app window never appeared")
+print("echo app window never appeared; window.list said:", out[:2000])
+sys.exit(1)
 EOF
+then
+  echo "integration: echo app window never appeared" >> "$OUT/summary.txt"; fail=1
+fi
 if DSH_CU_STRICT=1 DSH_CU_SKIP="${DSH_CU_SKIP:-flatpak,clipboard,read-only sandbox}" \
    python3 "$ROOT/tests/integration.py" 2>&1 | tee "$OUT/integration.log"; then
   echo "integration: PASS" >> "$OUT/summary.txt"
