@@ -74,4 +74,4 @@ jobs:
           /usr/bin/python3 tests/validate_schemas.py | tee schemas.out
           grep -q "schemas are valid" schemas.out
       - name: ruff
-        run: pipx run ruff check python tests
+        run: pipx run ruff==0.17.6 check python tests
