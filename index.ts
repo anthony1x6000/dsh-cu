@@ -703,7 +703,8 @@ export function renderResult(value: unknown, limit = 20_000): string {
 /** Describe a screenshot result in one line, since the image itself is a file. */
 export function renderScreenshot(value: unknown): string {
   if (!isRecord(value)) return renderResult(value)
-  const pixels = Array.isArray(value.pixels) ? value.pixels.join('x') : '?'
+  const saved = Array.isArray(value.image) ? value.image : value.pixels
+  const pixels = Array.isArray(saved) ? saved.join('x') : '?'
   const logical = isRecord(value.logical) ? value.logical : {}
   const origin = Array.isArray(logical.origin) ? logical.origin.join(',') : '?'
   const size = Array.isArray(logical.size) ? logical.size.join('x') : '?'
