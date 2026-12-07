@@ -89,10 +89,14 @@ echo "== DSH headless driven by the scripted model" | tee -a "$OUT/summary.txt"
 export FAKE_LLM_PORT=18080 FAKE_LLM_VERDICT="$OUT/verdict.jsonl" FAKE_LLM_KEY=not-a-real-key
 python3 "$ROOT/tests/ci/fake_llm.py" 2> "$OUT/fake-llm.log" &
 llm_pid=$!
-cat > "$OUT/headless.patch.yml" <<EOF
-- insert:
-    - id: dsh-cu-under-test
-      name: '$ROOT/lib/index.js'
+
+# write_patch <file> <model> [with-plugin]
+write_patch() {
+  {
+    if [ "${3:-}" = with-plugin ]; then
+      printf -- "- insert:\n    - id: dsh-cu-under-test\n      name: '%s'\n" "$ROOT/lib/index.js"
+    fi
+    cat <<EOF
 - id: llm-pi-ai
   config:
     providers:
@@ -102,19 +106,53 @@ cat > "$OUT/headless.patch.yml" <<EOF
         baseURL: http://127.0.0.1:$FAKE_LLM_PORT/v1
         models:
           - id: scripted
+          - id: control
 - id: agent-default-model
   config:
     provider: fake
-    model: scripted
+    model: $2
 EOF
-dsh_rc=0
-(cd "$OUT" && timeout 300 dsh headless --patch "$OUT/headless.patch.yml" \
-   --permission-mode danger-full-access --approval-policy never --json \
-   "Run the dsh-cu desktop scenario." > "$OUT/headless.jsonl" 2> "$OUT/headless.err") || dsh_rc=$?
+  } > "$1"
+}
+
+# run_headless <name> <patch>: run DSH headless, then require it to exit within
+# 30 s of its final event. A process that lingers is dumped and killed.
+run_headless() {
+  local name="$1" patch="$2" pid rc=0 deadline
+  (cd "$OUT" && exec dsh headless --patch "$patch" --permission-mode danger-full-access \
+     --approval-policy never --json "Run the dsh-cu desktop scenario." \
+     > "$OUT/$name.jsonl" 2> "$OUT/$name.err") &
+  pid=$!
+  deadline=$((SECONDS + 300))
+  while kill -0 "$pid" 2>/dev/null && ! grep -q '"type":"final"' "$OUT/$name.jsonl" 2>/dev/null; do
+    [ "$SECONDS" -ge "$deadline" ] && break
+    sleep 1
+  done
+  deadline=$((SECONDS + 30))
+  while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "$name: DSH still running 30 s after its final event" | tee -a "$OUT/summary.txt"
+    { echo "## process tree"; ps -ef --forest; echo "## dsh fds"; ls -l "/proc/$(pgrep -P "$pid" -n || echo "$pid")/fd" 2>&1; } \
+      > "$OUT/$name.linger.txt" 2>&1
+    pkill -TERM -P "$pid" 2>/dev/null || true; kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    return 124
+  fi
+  wait "$pid" || rc=$?
+  echo "$name: dsh headless exit $rc" | tee -a "$OUT/summary.txt"
+  return "$rc"
+}
+
+write_patch "$OUT/control.patch.yml" control
+control_rc=0; run_headless control "$OUT/control.patch.yml" || control_rc=$?
+
+write_patch "$OUT/headless.patch.yml" scripted with-plugin
+dsh_rc=0; run_headless headless "$OUT/headless.patch.yml" || dsh_rc=$?
 kill "$llm_pid" 2>/dev/null || true
-echo "dsh headless exit $dsh_rc" | tee -a "$OUT/summary.txt"
+
 verdict="$(tail -1 "$OUT/verdict.jsonl" 2>/dev/null || echo '{"verdict":"no verdict: DSH never reached the fake model"}')"
 echo "verdict: $verdict" | tee -a "$OUT/summary.txt"
+echo "control (no dsh-cu) exit: $control_rc" | tee -a "$OUT/summary.txt"
 if [ "$dsh_rc" -ne 0 ] || ! grep -q '"SCENARIO PASSED"' <<<"$verdict"; then
   fail=1
   echo "--- headless.err"; tail -30 "$OUT/headless.err"

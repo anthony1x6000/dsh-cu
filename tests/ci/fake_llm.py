@@ -198,11 +198,26 @@ def completion(action: dict, model: str, call_id: str) -> dict:
             "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": USAGE}
 
 
-def _decide(body: dict) -> dict:
-    missing = missing_tools(body.get("tools") or [])
+AUX_REPLY = "CI session"
+CONTROL_REPLY = "CONTROL OK"
+
+
+def decide(body: dict) -> tuple[dict, bool]:
+    """The answer for one request, and whether it is the scenario's verdict.
+
+    Requests that offer no tools are DSH's own side calls (session titles and
+    the like); the ``control`` model answers at once, for a run without dsh-cu.
+    """
+    tools = body.get("tools") or []
+    if not tools:
+        return {"final": AUX_REPLY}, False
+    if body.get("model") == "control":
+        return {"final": CONTROL_REPLY}, False
+    missing = missing_tools(tools)
     if missing:
-        return {"final": f"SCENARIO FAILED at tools: DSH did not offer {missing}"}
-    return next_action(parse_history(body.get("messages") or []))
+        return {"final": f"SCENARIO FAILED at tools: DSH did not offer {missing}"}, True
+    action = next_action(parse_history(body.get("messages") or []))
+    return action, "final" in action
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -220,10 +235,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         model = body.get("model", "scripted")
-        action = _decide(body)
+        action, is_verdict = decide(body)
         call_id = f"call_{len(parse_history(body.get('messages') or []))}"
-        print(f"fake-llm: {json.dumps(action)[:300]}", file=sys.stderr, flush=True)
-        if "final" in action and (path := os.environ.get("FAKE_LLM_VERDICT")):
+        print(f"fake-llm: [{model}] {json.dumps(action)[:300]}", file=sys.stderr, flush=True)
+        if is_verdict and (path := os.environ.get("FAKE_LLM_VERDICT")):
             with open(path, "a", encoding="utf-8") as out:
                 out.write(json.dumps({"verdict": action["final"]}) + "\n")
         if not body.get("stream"):

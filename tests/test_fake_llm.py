@@ -86,6 +86,31 @@ class ToolListTests(unittest.TestCase):
         self.assertNotIn("cu_status", missing)
 
 
+class DecideTests(unittest.TestCase):
+    def test_auxiliary_requests_without_tools_get_plain_text_and_no_verdict(self) -> None:
+        action, verdict = fake_llm.decide({"model": "scripted", "messages": [{"role": "user", "content": "title?"}]})
+        self.assertEqual(action, {"final": fake_llm.AUX_REPLY})
+        self.assertFalse(verdict)
+
+    def test_the_control_model_answers_at_once(self) -> None:
+        body = {"model": "control", "tools": [{"type": "function", "function": {"name": "bash"}}], "messages": []}
+        action, verdict = fake_llm.decide(body)
+        self.assertEqual(action, {"final": fake_llm.CONTROL_REPLY})
+        self.assertFalse(verdict)
+
+    def test_scenario_requests_without_cu_tools_fail_with_a_verdict(self) -> None:
+        body = {"model": "scripted", "tools": [{"type": "function", "function": {"name": "bash"}}], "messages": []}
+        action, verdict = fake_llm.decide(body)
+        self.assertTrue(action["final"].startswith("SCENARIO FAILED at tools"))
+        self.assertTrue(verdict)
+
+    def test_a_scenario_tool_call_is_not_a_verdict(self) -> None:
+        tools = [{"type": "function", "function": {"name": n}} for n in fake_llm.EXPECTED_TOOLS]
+        action, verdict = fake_llm.decide({"model": "scripted", "tools": tools, "messages": []})
+        self.assertEqual(action["tool"], "cu_status")
+        self.assertFalse(verdict)
+
+
 class StreamTests(unittest.TestCase):
     def test_tool_call_stream_shape(self) -> None:
         chunks = fake_llm.stream_chunks({"tool": "cu_status", "args": {}}, "scripted", call_id="call_1")
