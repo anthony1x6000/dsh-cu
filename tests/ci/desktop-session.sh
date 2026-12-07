@@ -37,7 +37,8 @@ fi
 
 # --- inside the compositor ----------------------------------------------------
 fail=0
-trap 'echo "$fail" > "$OUT/result"' EXIT
+# Any unexpected exit (set -e) is a failure, never a silent pass.
+trap 'rc=$?; [ "$rc" -ne 0 ] && fail=1; echo "$fail" > "$OUT/result"' EXIT
 export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland NO_AT_BRIDGE=0 GTK_A11Y=atspi
 export DSH_CU_SCREENSHOT_DIR="$OUT/shots" DSH_CU_STATE_DIR="$OUT/state"
 mkdir -p "$DSH_CU_SCREENSHOT_DIR"

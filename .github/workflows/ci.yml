@@ -98,7 +98,7 @@ jobs:
           dnf -y -q install --setopt=install_weak_deps=False \
             tar xz git procps-ng util-linux which findutils \
             kwin kf6-kservice mesa-dri-drivers dbus-daemon dbus-tools at-spi2-core \
-            gtk4 python3 python3-gobject python3-dbus python3-pillow libei spectacle
+            gtk4 gobject-introspection python3 python3-gobject python3-dbus python3-pillow libei spectacle
           rpm -q kwin libei gtk4
           # Fedora gives kwin_wayland cap_sys_nice; the container's bounding set refuses that exec.
           dnf -y -q install libcap && setcap -r "$(readlink -f /usr/bin/kwin_wayland)"
