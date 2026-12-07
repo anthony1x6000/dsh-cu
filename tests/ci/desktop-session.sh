@@ -27,10 +27,20 @@ EOF
   kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
   echo "== starting kwin_wayland (virtual output)"
   rc=0
-  DSH_CU_INSIDE=1 OUT="$OUT" kwin_wayland --virtual --no-lockscreen --width 1280 --height 800 \
-    --exit-with-session "$ROOT/tests/ci/desktop-session.sh" > "$OUT/kwin.log" 2>&1 || rc=$?
+  # No GPU: QPainter compositing. Debug categories make a crash point visible in kwin.log.
+  export KWIN_COMPOSE=Q QT_LOGGING_RULES="kwin_*.debug=true"
+  kwin=(kwin_wayland --virtual --no-lockscreen --width 1280 --height 800
+        --exit-with-session "$ROOT/tests/ci/desktop-session.sh")
+  if command -v gdb >/dev/null; then
+    kwin=(gdb -q -batch -return-child-result -ex run -ex "thread apply all bt 25" --args "${kwin[@]}")
+  fi
+  DSH_CU_INSIDE=1 OUT="$OUT" "${kwin[@]}" > "$OUT/kwin.log" 2>&1 || rc=$?
   echo "kwin exited $rc"
-  [ -f "$OUT/result" ] || { echo "inner session never finished; kwin log tail:"; tail -40 "$OUT/kwin.log"; exit 1; }
+  if [ ! -f "$OUT/result" ]; then
+    echo "inner session never finished; kwin log (backtrace if it crashed):"
+    grep -A60 -m1 "received signal\|^Thread 1" "$OUT/kwin.log" || tail -60 "$OUT/kwin.log"
+    exit 1
+  fi
   cat "$OUT/summary.txt" 2>/dev/null || true
   exit "$(cat "$OUT/result")"
 fi
