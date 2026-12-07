@@ -332,7 +332,14 @@ python3 tests/validate_schemas.py --session <log.jsonl>   # every tool in a reco
 
 CI (Node 24) runs everything that needs no desktop: the `lib/` build-drift check, `selfcheck` against
 the real `@deepseek-ai/dsh-tools` validator, packaging and launcher-mode checks, the Python unit tests,
-the meta-schema check, and `ruff`. `test:integration` and `test:e2e` stay manual (they drive a live desktop).
+the meta-schema check, and `ruff`.
+
+The `desktop` CI job boots a real Plasma 6 KWin (`kwin_wayland --virtual`) in a Fedora container and runs
+`tests/ci/desktop-session.sh`: `tests/integration.py` in strict mode (`DSH_CU_STRICT=1`; skips fail unless named in
+`DSH_CU_SKIP`), then a real `dsh headless` session whose model is `tests/ci/fake_llm.py`, an OpenAI-compatible
+server that replays a scripted `cu_*` conversation against a small GTK app (launch, type, find the button through
+AT-SPI, click it through EIS, check the captions, screenshot). No API key is involved. Logs and screenshots are
+uploaded as the `desktop-*` artifact; a weekly run repeats it on Fedora rawhide. `test:e2e` stays manual.
 
 ### Latency: where the time goes
 
