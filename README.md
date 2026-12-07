@@ -115,10 +115,14 @@ traps below.
 2. `cu_windows` — take the window id.
 3. `cu_window { action: "activate" }` — synthetic input lands on the focused
    window, so this is not optional.
-4. Observe: `cu_screenshot` and read the PNG back with `read_image`, or
-   `cu_a11y_find` when the app publishes a widget tree.
+4. Observe, text first. `cu_a11y_windows` says whether the app publishes an
+   accessibility tree. If it does, `cu_a11y_find` or `cu_a11y_tree` returns
+   names, roles, states, values, and text as JSON, with no screenshot needed.
+   Element `text` is cut at 200 characters. Use `cu_screenshot` (read back with
+   `read_image`) for apps with no tree, visual content, or an empty tree result.
 5. Act: `cu_a11y_invoke` for a named control, otherwise `cu_mouse`/`cu_keyboard`.
-6. Verify again. A click that was not observed did not happen.
+6. Verify again with the same kind of observation. A click that was not observed
+   did not happen.
 
 ## Coordinates
 

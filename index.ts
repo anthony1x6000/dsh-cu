@@ -703,7 +703,8 @@ export function renderResult(value: unknown, limit = 20_000): string {
 /** Describe a screenshot result in one line, since the image itself is a file. */
 export function renderScreenshot(value: unknown): string {
   if (!isRecord(value)) return renderResult(value)
-  const pixels = Array.isArray(value.pixels) ? value.pixels.join('x') : '?'
+  const saved = Array.isArray(value.image) ? value.image : value.pixels
+  const pixels = Array.isArray(saved) ? saved.join('x') : '?'
   const logical = isRecord(value.logical) ? value.logical : {}
   const origin = Array.isArray(logical.origin) ? logical.origin.join(',') : '?'
   const size = Array.isArray(logical.size) ? logical.size.join('x') : '?'
@@ -1191,11 +1192,18 @@ accessibility, flatpak apps.
 2. \`cu_windows\` — find the target and take its KWin window id and geometry.
 3. \`cu_window\` with \`action: "activate"\` — focus it. Synthetic input lands on
    whichever window has focus, so this is not optional.
-4. Observe: \`cu_screenshot\` (read the PNG back with \`read_image\`), or
-   \`cu_a11y_find\` when the app publishes a widget tree.
+4. Observe, text first. \`cu_a11y_windows\` says whether the app publishes an
+   accessibility tree. If it does, read it with \`cu_a11y_find\` (\`query\`, \`app\`,
+   \`states\`) or \`cu_a11y_tree\` (\`app\`, \`role\`, \`maxElements\`): names, roles,
+   states, values, and text come back as JSON, so no image is needed. Element
+   \`text\` is cut at 200 characters; read a long document or editor from a
+   screenshot. Use \`cu_screenshot\` (read the PNG back with \`read_image\`) when the
+   app has no tree, the content is visual (a canvas, a game, a rendered page or
+   map), or the tree comes back empty.
 5. Act: \`cu_a11y_invoke\` for a named control, otherwise \`cu_mouse\`/\`cu_keyboard\`
    at coordinates.
-6. Verify: screenshot or accessibility state again. Never assume a click landed.
+6. Verify with the same kind of observation you used in step 4. Never assume a
+   click landed.
 
 ## Waiting
 
