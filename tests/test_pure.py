@@ -433,8 +433,24 @@ class ScreenshotMappingTests(unittest.TestCase):
         self.assertIn("matches neither", reason)
 
     def test_every_raw_format_kwin_sends_is_mapped(self) -> None:
-        for image_format in (4, 5, 6, 16):
+        # 17/18 (RGBA8888, premultiplied) come from KWin's software renderer.
+        for image_format in (4, 5, 6, 16, 17, 18):
             self.assertIn(image_format, shot.RAW_FORMATS)
+
+    def test_premultiplied_rgba8888_frames_decode_to_straight_alpha(self) -> None:
+        data = bytes([100, 50, 25, 255, 50, 25, 0, 128])
+        frame = {"format": 18, "width": 2, "height": 1, "stride": 8, "data": data}
+        image = shot._image_from_raw(frame)
+        self.assertEqual(image.mode, "RGBA")
+        self.assertEqual(image.getpixel((0, 0)), (100, 50, 25, 255))
+        red, green, _blue, alpha = image.getpixel((1, 0))
+        self.assertEqual(alpha, 128)
+        self.assertAlmostEqual(red, 100, delta=1)
+        self.assertAlmostEqual(green, 50, delta=1)
+
+    def test_straight_rgba8888_frames_keep_their_bytes(self) -> None:
+        frame = {"format": 17, "width": 1, "height": 1, "stride": 4, "data": bytes([1, 2, 3, 4])}
+        self.assertEqual(shot._image_from_raw(frame).getpixel((0, 0)), (1, 2, 3, 4))
 
     def test_uniform_frames_are_detected(self) -> None:
         from PIL import Image
