@@ -286,6 +286,30 @@ await assert.rejects(
 await fakeClient.dispose()
 assert.equal(fakeClient.running, false)
 
+// --- plugin lifecycle --------------------------------------------------------
+
+// Cordis 4 has no 'dispose' event: cleanup runs only when apply() resolves to a
+// disposer. Without it the resident bridge outlives the plugin and keeps a
+// one-shot `dsh headless` process from exiting (found by the desktop CI job).
+const lifecycle = fakeContext()
+const teardown: unknown = await apply(lifecycle.ctx, { bridgePath: fakeLauncher, requestTimeoutMs: 3_000 })
+assert.equal(typeof teardown, 'function', 'apply must resolve to a Cordis effect disposer')
+const liveTool = lifecycle.registered.find((tool) => tool.name === 'cu_status') as unknown as {
+  execute(args: Record<string, unknown>, exec: { signal: AbortSignal }): Promise<unknown>
+}
+const liveSignal = new AbortController().signal
+assert.deepEqual(await liveTool.execute({}, { signal: liveSignal }), { op: 'status', args: {} })
+await (teardown as () => Promise<void>)()
+assert.equal(lifecycle.registered.length, 0, 'teardown unregisters every tool')
+assert.ok(lifecycle.order.includes('dispose-skill:plasma-computer-use'), 'teardown unregisters the skill')
+await assert.rejects(
+  () => liveTool.execute({}, { signal: liveSignal }),
+  (error: Error & { code?: string }) => {
+    assert.equal(error.code, 'DISPOSED')
+    return true
+  },
+)
+
 // --- tool schema validity ----------------------------------------------------
 
 // Tool schemas travel with every model request, so an invalid one breaks every

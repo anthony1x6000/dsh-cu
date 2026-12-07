@@ -92,8 +92,19 @@ class Bridge:
             self.child.kill()
 
 
+# CI knobs: DSH_CU_SKIP excludes checks by name substring (comma-separated), and
+# DSH_CU_STRICT=1 turns every other skip into a failure, so a desktop that loses a
+# capability cannot pass by skipping it.
+EXCLUDED = [item.strip() for item in os.environ.get("DSH_CU_SKIP", "").split(",") if item.strip()]
+STRICT = os.environ.get("DSH_CU_STRICT") == "1"
+EXCLUDED_DETAIL = "excluded by DSH_CU_SKIP"
+
+
 def check(name: str, function) -> None:  # noqa: ANN001 - test callable
     """Run one check, recording PASS, FAIL, or SKIP(raised SkipCheck)."""
+    if any(item in name for item in EXCLUDED):
+        record(name, SKIP, EXCLUDED_DETAIL)
+        return
     try:
         detail = function()
     except SkipCheck as exc:
@@ -494,6 +505,11 @@ def main() -> int:
     )
     for name_, _status, detail in failures:
         print(f"  FAILED: {name_} — {detail}")
+    unexpected = [entry for entry in skipped if entry[2] != EXCLUDED_DETAIL]
+    if STRICT and unexpected:
+        for name_, _status, detail in unexpected:
+            print(f"  STRICT: {name_} skipped — {detail}")
+        return 1
     return 1 if failures else 0
 
 
