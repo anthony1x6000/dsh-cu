@@ -24,6 +24,12 @@ jobs:
         run: |
           pnpm build
           git diff --exit-code -- lib/
+      - name: upload the fresh lib/ to commit when it drifted
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lib
+          path: lib/
       # Without the harness validator selfcheck falls back to structural checks only.
       - name: install the harness schema validator
         run: npm install --no-save --prefix "$RUNNER_TEMP/dsh" @deepseek-ai/dsh-tools@next
@@ -59,7 +65,7 @@ jobs:
       - name: system python bindings
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-dbus python3-gi gir1.2-atspi-2.0 python3-jsonschema
+          sudo apt-get install -y -qq python3-dbus python3-gi gir1.2-atspi-2.0 python3-jsonschema python3-pil
       - name: unit tests
         run: /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
       # One malformed tool schema makes every model request 400.
