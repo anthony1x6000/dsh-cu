@@ -1125,13 +1125,15 @@ export function buildDefinition(spec: ToolSpec, client: BridgeClient, prefix: st
  * validation is therefore skipped with a loud message instead of being
  * registered, which keeps the rest of the harness usable.
  *
- * Returning nothing is deliberate: an async plugin entry point may only resolve
- * to an effect, and a count is not one (Cordis rejects it with "Invalid effect").
+ * Resolves to the Cordis effect disposer: Cordis 4 has no `dispose` event, so the
+ * returned function is the only hook that runs when the plugin is unloaded or the
+ * host exits. It unregisters every tool and the skill and stops the bridge child,
+ * which would otherwise keep the host process (e.g. `dsh headless`) alive.
  *
  * @param ctx - plugin context; `ctx.tools` must be mounted.
  * @param config - optional plugin configuration.
  */
-export async function apply(ctx: PluginContext, config: Config = {}): Promise<void> {
+export async function apply(ctx: PluginContext, config: Config = {}): Promise<() => Promise<void>> {
   const resolved = resolveConfig(config)
   const launcher = launcherPath(resolved)
   const client = new BridgeClient(resolved, launcher)
@@ -1161,11 +1163,6 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<vo
   const skill = resolved.enableSkill ? skillRegistration(ctx, resolved) : undefined
   if (skill !== undefined) disposers.push(skill)
 
-  ctx.on?.('dispose', () => {
-    for (const dispose of disposers.splice(0)) dispose()
-    void client.dispose()
-  })
-
   const startup = `dsh-cu: registered ${String(disposers.length)} computer-use entries `
     + `(prefix "${resolved.toolPrefix}", bridge ${launcher}, schemas ${schemaFingerprint()})`
     + (skipped.length > 0 ? `; skipped ${skipped.join(', ')} for invalid schemas` : '')
@@ -1173,6 +1170,11 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<vo
   // Also on stderr: a host that wires no log sink to `ctx.logger` would
   // otherwise swallow the only evidence that the tools mounted.
   console.error(startup)
+
+  return async () => {
+    for (const dispose of disposers.splice(0)) dispose()
+    await client.dispose()
+  }
 }
 
 /** The skill body: the loop that keeps an agent out of the usual traps. */
