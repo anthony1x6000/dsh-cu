@@ -315,7 +315,7 @@ def _window(**overrides: object) -> dict[str, object]:
     return base
 
 
-class WindowMatchTests(unittest.TestCase):
+class ToplevelMatchTests(unittest.TestCase):
     """Matching rules are fail-closed: a wrong coordinate clicks something else."""
 
     def test_client_rectangle_wins_over_buffer(self) -> None:

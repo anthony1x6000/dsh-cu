@@ -344,7 +344,7 @@ class EISClient:
             wait = 0.0
 
     def _live_device(self, role: str) -> int:
-        library = get_libei()
+        get_libei()  # fail fast when libei is missing
         self._drain_events(0.0)
         deadline = time.monotonic() + DEVICE_REPLACEMENT_TIMEOUT_S
         while True:
