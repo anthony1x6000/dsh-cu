@@ -1,0 +1,71 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # DSH loads the committed lib/index.js, not index.ts: a stale build ships silently.
+      - name: committed lib/ matches a fresh build
+        run: |
+          pnpm build
+          git diff --exit-code -- lib/
+      # Without the harness validator selfcheck falls back to structural checks only.
+      - name: install the harness schema validator
+        run: npm install --no-save --prefix "$RUNNER_TEMP/dsh" @deepseek-ai/dsh-tools@next
+      - name: selfcheck against the harness validator
+        env:
+          DSH_CU_TOOLS_ENTRY: ${{ runner.temp }}/dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js
+        run: |
+          pnpm selfcheck 2> >(tee selfcheck.err >&2)
+          if grep -q "harness validator was not resolvable" selfcheck.err; then
+            echo "::error::selfcheck did not use the harness validator"; exit 1
+          fi
+      - name: bridge launcher stays executable
+        run: test "$(git ls-files -s bin/dsh-cu-bridge | cut -c1-6)" = 100755
+      - name: package ships the bridge and the built plugin
+        run: |
+          npm pack --dry-run --json > pack.json
+          node -e "
+            const files = new Set(require('./pack.json')[0].files.map(f => f.path))
+            const need = ['lib/index.js', 'lib/index.d.ts', 'bin/dsh-cu-bridge', 'cordis.patch.yml',
+              'python/dsh_cu_bridge/__main__.py', 'python/dsh_cu_bridge/rpc.py']
+            const missing = need.filter(f => !files.has(f))
+            if (missing.length) { console.error('missing from package:', missing); process.exit(1) }
+          "
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      # The bridge imports dbus at module load; use distro python with its bindings.
+      - name: system python bindings
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-dbus python3-gi gir1.2-atspi-2.0 python3-jsonschema
+      - name: unit tests
+        run: /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
+      # One malformed tool schema makes every model request 400.
+      - name: meta-schema check of every tool schema
+        run: |
+          /usr/bin/python3 tests/validate_schemas.py | tee schemas.out
+          grep -q "schemas are valid" schemas.out
+      - name: ruff
+        run: pipx run ruff check python tests

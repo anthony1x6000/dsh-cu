@@ -330,6 +330,10 @@ python3 tests/validate_schemas.py            # meta-schema check of every tool s
 python3 tests/validate_schemas.py --session <log.jsonl>   # every tool in a recorded request
 ```
 
+CI (Node 24) runs everything that needs no desktop: the `lib/` build-drift check, `selfcheck` against
+the real `@deepseek-ai/dsh-tools` validator, packaging and launcher-mode checks, the Python unit tests,
+the meta-schema check, and `ruff`. `test:integration` and `test:e2e` stay manual (they drive a live desktop).
+
 ### Latency: where the time goes
 
 Measured per operation on the live desktop (median): `pointer.position` 10 ms,
