@@ -41,12 +41,15 @@ from .rpc import BridgeError
 # QImage::Format values KWin sends, mapped to Pillow raw modes. The *32 formats
 # are little-endian integers (memory order B,G,R,A); the *8888 formats are
 # byte-ordered (memory order R,G,B,X). 4=RGB32, 5=ARGB32, 6=ARGB32_Premultiplied,
-# 16=RGBX8888. A missing format key is treated as 6.
+# 16=RGBX8888, 17=RGBA8888, 18=RGBA8888_Premultiplied (KWin's software renderer).
+# A missing format key is treated as 6.
 RAW_FORMATS: dict[int, tuple[str, str]] = {
     4: ("RGB", "BGRX"),
     5: ("RGBA", "BGRA"),
     6: ("RGBA", "BGRA"),
     16: ("RGB", "RGBX"),
+    17: ("RGBA", "RGBA"),
+    18: ("RGBA", "RGBa"),
 }
 
 CAPTURE_TIMEOUT_S = 8.0

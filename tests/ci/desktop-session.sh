@@ -76,7 +76,7 @@ EOF
 then
   echo "integration: echo app window never appeared" >> "$OUT/summary.txt"; fail=1
 fi
-if DSH_CU_STRICT=1 DSH_CU_SKIP="${DSH_CU_SKIP:-flatpak,clipboard,read-only sandbox}" \
+if DSH_CU_STRICT=1 DSH_CU_SKIP="${DSH_CU_SKIP:-flatpak:,clipboard,read-only sandbox}" \
    python3 "$ROOT/tests/integration.py" 2>&1 | tee "$OUT/integration.log"; then
   echo "integration: PASS" >> "$OUT/summary.txt"
 else
@@ -92,7 +92,7 @@ llm_pid=$!
 cat > "$OUT/headless.patch.yml" <<EOF
 - insert:
     - id: dsh-cu-under-test
-      name: '$ROOT'
+      name: '$ROOT/lib/index.js'
 - id: llm-pi-ai
   config:
     providers:
