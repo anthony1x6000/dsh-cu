@@ -82,6 +82,8 @@ jobs:
 
   # Real Plasma 6 KWin on a virtual output: live bridge checks, then DSH headless
   # driven by a scripted fake model (tests/ci/fake_llm.py) — no API key involved.
+  # Runs the container by hand so the host can load udmabuf first: KWin's software
+  # (llvmpipe) renderer needs /dev/udmabuf, and without it ScreenShot2 crashes KWin.
   desktop:
     runs-on: ubuntu-latest
     strategy:
@@ -89,34 +91,19 @@ jobs:
       matrix:
         fedora: ${{ fromJSON(github.event_name == 'schedule' && '["45","rawhide"]' || '["45"]') }}
     continue-on-error: ${{ matrix.fedora == 'rawhide' }}
-    container:
-      image: quay.io/fedora/fedora:${{ matrix.fedora }}
     timeout-minutes: 30
     steps:
-      - name: desktop packages
-        run: |
-          dnf -y -q install --setopt=install_weak_deps=False \
-            tar xz git procps-ng util-linux which findutils \
-            kwin kf6-kservice mesa-dri-drivers mesa-libEGL mesa-libGLES dbus-daemon dbus-tools at-spi2-core \
-            gtk4 gobject-introspection python3 python3-gobject python3-dbus python3-pillow libei spectacle gdb
-          rpm -q kwin libei gtk4
-          # Fedora gives kwin_wayland cap_sys_nice; the container's bounding set refuses that exec.
-          dnf -y -q install libcap && setcap -r "$(readlink -f /usr/bin/kwin_wayland)"
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - name: install DeepSeek Harness
-        run: npm install -g --no-fund --no-audit @deepseek-ai/dsh@0.2.2-rc.5 && dsh --version
-      - name: run the desktop session as an unprivileged user
+      - name: load udmabuf
         run: |
-          useradd -m ci
-          cp -a "$GITHUB_WORKSPACE" /home/ci/dsh-cu && chown -R ci:ci /home/ci/dsh-cu
-          runuser -u ci -- env HOME=/home/ci PATH="$PATH" OUT=/home/ci/out \
-            dbus-run-session -- /home/ci/dsh-cu/tests/ci/desktop-session.sh
-      - name: collect logs and screenshots
-        if: always()
-        run: cp -a /home/ci/out "$GITHUB_WORKSPACE/desktop-out" 2>/dev/null || true
+          sudo modprobe udmabuf || { sudo apt-get update -qq && sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" && sudo modprobe udmabuf; }
+          ls -l /dev/udmabuf
+      - name: Plasma desktop session in Fedora ${{ matrix.fedora }}
+        run: |
+          mkdir -p desktop-out
+          docker run --rm --device /dev/udmabuf \
+            -v "$PWD:/src:ro" -v "$PWD/desktop-out:/out" \
+            quay.io/fedora/fedora:${{ matrix.fedora }} /src/tests/ci/container-run.sh
       - uses: actions/upload-artifact@v7
         if: always()
         with:

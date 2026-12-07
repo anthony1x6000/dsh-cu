@@ -27,8 +27,8 @@ EOF
   kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
   echo "== starting kwin_wayland (virtual output)"
   rc=0
-  # No GPU: QPainter compositing. Debug categories make a crash point visible in kwin.log.
-  export KWIN_COMPOSE=Q QT_LOGGING_RULES="kwin_*.debug=true"
+  # Debug categories make a failure point visible in kwin.log.
+  export QT_LOGGING_RULES="kwin_*.debug=true" QT_FORCE_STDERR_LOGGING=1
   kwin=(kwin_wayland --virtual --no-lockscreen --width 1280 --height 800
         --exit-with-session "$ROOT/tests/ci/desktop-session.sh")
   if command -v gdb >/dev/null; then
