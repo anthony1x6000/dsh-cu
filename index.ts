@@ -79,6 +79,15 @@ export interface Config {
   /** Absolute path to the launcher, when it was moved out of this package. */
   bridgePath?: string
   /**
+   * Argv of an external bridge process, when the bridge does not run from this
+   * package. The command must speak the bridge protocol on stdio (`--serve` for
+   * the bundled launcher). The first element is the executable; the rest are
+   * passed verbatim. A tailcat client that reaches
+   * `tailcat serve exec -- dsh-cu-bridge --serve` is one example. Mutually
+   * exclusive with `bridgePath`.
+   */
+  bridgeCommand?: string[]
+  /**
    * Directory KWin can read for the temporary scripts window control needs.
    * Set this when the harness runs with a private `/tmp` (a sandbox), because
    * KWin is a different process and cannot see a private mount.
@@ -123,6 +132,7 @@ export interface PluginContext {
 export interface ResolvedConfig {
   python: string
   bridgePath: string | undefined
+  bridgeCommand: string[] | undefined
   scriptDir: string | undefined
   stateDir: string | undefined
   screenshotDir: string | undefined
@@ -178,6 +188,22 @@ function optionalString(value: unknown, label: string): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
+/** Read an optional argv list; every token is one process argument. */
+function optionalCommand(value: unknown, label: string): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length === 0 || value.some((item) => typeof item !== 'string')) {
+    throw new Error(`dsh-cu: ${label} must be a non-empty array of strings`)
+  }
+  const argv = value as string[]
+  if (argv[0].length === 0) {
+    throw new Error(`dsh-cu: ${label} must start with an executable`)
+  }
+  if (argv.some((item) => item.includes('\0'))) {
+    throw new Error(`dsh-cu: ${label} must not contain a NUL byte`)
+  }
+  return [...argv]
+}
+
 /**
  * Apply defaults and validate one plugin config object.
  * @param config - raw plugin config, possibly empty.
@@ -192,9 +218,15 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
   if (!/^[A-Za-z][A-Za-z0-9_-]*$/u.test(prefix)) {
     throw new Error(`dsh-cu: toolPrefix must match [A-Za-z][A-Za-z0-9_-]*, got ${JSON.stringify(prefix)}`)
   }
+  const bridgePath = optionalString(config.bridgePath, 'bridgePath')
+  const bridgeCommand = optionalCommand(config.bridgeCommand, 'bridgeCommand')
+  if (bridgePath !== undefined && bridgeCommand !== undefined) {
+    throw new Error('dsh-cu: bridgeCommand and bridgePath cannot both be set')
+  }
   return {
     python: config.python ?? process.env.DSH_CU_PYTHON ?? DEFAULT_PYTHON,
-    bridgePath: optionalString(config.bridgePath, 'bridgePath'),
+    bridgePath,
+    bridgeCommand,
     scriptDir: optionalString(config.scriptDir, 'scriptDir') ?? optionalString(process.env.DSH_CU_SCRIPT_DIR, 'DSH_CU_SCRIPT_DIR'),
     stateDir: optionalString(config.stateDir, 'stateDir') ?? optionalString(process.env.DSH_CU_STATE_DIR, 'DSH_CU_STATE_DIR'),
     screenshotDir: optionalString(config.screenshotDir, 'screenshotDir')
@@ -289,14 +321,15 @@ export class BridgeClient {
   private ensureChild(): ChildProcess {
     if (this.disposed) throw new BridgeError('the dsh-cu plugin has been disposed', 'DISPOSED')
     if (this.running) return this.child as ChildProcess
-    if (!existsSync(this.launcher)) {
+    const argv = this.config.bridgeCommand ?? [this.launcher, '--serve']
+    if (this.config.bridgeCommand === undefined && !existsSync(this.launcher)) {
       throw new BridgeError(
         `the dsh-cu bridge launcher is missing at ${this.launcher}; reinstall the dsh-cu bundle `
-        + 'or point config.bridgePath at it',
+        + 'or point config.bridgePath at it (or set bridgeCommand)',
         'BRIDGE_MISSING',
       )
     }
-    const child = spawn(this.launcher, ['--serve'], {
+    const child = spawn(argv[0], argv.slice(1), {
       env: this.childEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,

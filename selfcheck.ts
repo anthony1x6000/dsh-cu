@@ -62,6 +62,15 @@ assert.throws(() => resolveConfig({ scriptDir: 42 as unknown as string }), /scri
 // An empty string means "not configured", not "use the empty path".
 assert.equal(resolveConfig({ scriptDir: '   ' }).scriptDir, undefined)
 
+// A remote bridge is an argv, not a shell string: every token stays one argv.
+const bridged = resolveConfig({ bridgeCommand: ['/usr/bin/tailcat', '--key=lab', 'tcABC'] })
+assert.deepEqual(bridged.bridgeCommand, ['/usr/bin/tailcat', '--key=lab', 'tcABC'])
+assert.equal(bridged.bridgePath, undefined)
+assert.throws(() => resolveConfig({ bridgeCommand: [] }), /bridgeCommand must be a non-empty array/)
+assert.throws(() => resolveConfig({ bridgeCommand: [''] }), /bridgeCommand must start with an executable/)
+assert.throws(() => resolveConfig({ bridgeCommand: ['tailcat', 1 as unknown as string] }), /bridgeCommand must be a non-empty array/)
+assert.throws(() => resolveConfig({ bridgeCommand: ['tailcat'], bridgePath: '/opt/bridge' }), /bridgeCommand and bridgePath cannot both be set/)
+
 // --- tool specifications -----------------------------------------------------
 
 const suffixes = TOOL_SPECS.map((spec) => spec.suffix)
@@ -236,6 +245,10 @@ process.stdin.on('data', (chunk) => {
       process.stdout.write(JSON.stringify({ id: request.id, ok: false, error: { code: 'FAKE_FAIL', message: 'nope', detail: { x: 1 } } }) + '\\n')
       continue
     }
+    if (request.op === 'argv') {
+      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result: { argv: process.argv.slice(2) } }) + '\\n')
+      continue
+    }
     // Split one frame across two writes to prove the client frames on newlines.
     const frame = JSON.stringify({ id: request.id, ok: true, result: { op: request.op, args: request.args } }) + '\\n'
     process.stdout.write(frame.slice(0, 5))
@@ -252,6 +265,16 @@ assert.equal(launcherPath(fakeConfig), fakeLauncher)
 const echoed = await fakeClient.request('window.list', { app: 'brave' })
 assert.deepEqual(echoed, { op: 'window.list', args: { app: 'brave' } })
 assert.equal(fakeClient.running, true)
+
+// bridgeCommand spawns the given argv verbatim and does not require the
+// package launcher to exist. The trailing tokens prove `--serve` is not appended.
+const commandConfig = resolveConfig({
+  bridgeCommand: [process.execPath, fakeLauncher, 'alpha', '--beta'],
+  requestTimeoutMs: 3_000,
+})
+const commandClient = new BridgeClient(commandConfig, join(scratch, 'missing-launcher'))
+assert.deepEqual(await commandClient.request('argv', {}), { argv: ['alpha', '--beta'] })
+await commandClient.dispose()
 
 await assert.rejects(
   () => fakeClient.request('fail', {}),
