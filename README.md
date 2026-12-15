@@ -278,7 +278,7 @@ matches on the executable path. Point `DSH_CU_PYTHON` at a dedicated interpreter
     # bridgeCommand: [tailcat, 'tc...']    # external bridge argv; replaces bridgePath
     scriptDir: /home/me/.cache/dsh-cu/kwin-scripts   # must be readable by KWin
     stateDir: /home/me/.local/state/dsh-cu
-    screenshotDir: /home/me/Pictures/dsh-cu
+    screenshotDir: /home/me/Pictures/dsh-cu          # local; remote frames are fetched here
     requestTimeoutMs: 60000
     launchTimeoutMs: 20000
     toolPrefix: cu_
@@ -340,18 +340,21 @@ client side:
 `tailcat <address>` uses its default port 1, which the `exec` service carries;
 the port argument is only needed when the server maps that service elsewhere.
 KWin, AT-SPI and the session bus are reached on the **desktop**, so the server
-command's environment is what matters. `DSH_CU_STATE_DIR`, `DSH_CU_SCREENSHOT_DIR`
-and the other `DSH_CU_*` values for a remote bridge therefore belong to the
-server command (or its wrapper), not to the DSH-side config. The bridge's
-diagnostic stderr goes to the tailcat server's stderr; protocol errors still
-arrive in the JSON response.
+command's environment is what matters for them: `DSH_CU_PYTHON`,
+`DSH_CU_SCRIPT_DIR`, and the bridge's own `DSH_CU_STATE_DIR` (or its default)
+belong on the desktop command. The bridge's diagnostic stderr goes to the
+tailcat server's stderr; protocol errors still arrive in the JSON response.
 
-**Remote screenshots need a file path both hosts can see.** `cu_screenshot` saves
-the image on the desktop and the tool result names that path. When the DSH host
-cannot read it, a later `read_image` fails; copy the file over with a
-file-transfer tool (for example dsh-remote's `rw_download` into the local mirror)
-or point `saveTo`/`screenshotDir` at a shared directory. Window geometry,
-accessibility results and coordinate data need no transfer.
+**Remote screenshots are fetched over the bridge automatically.** `cu_screenshot`
+asks the bridge to include the frame bytes in its response, then writes them to
+the DSH host and returns that local path. `read_image` works with no shared
+filesystem, and the base64 wire field never reaches the model. The DSH-side
+`screenshotDir` (or `DSH_CU_SCREENSHOT_DIR`) is the destination; without either,
+fetched frames go to `stateDir/screenshots`, then the OS temporary directory.
+The bridge's own temporary copy is still governed by `DSH_CU_SCREENSHOT_DIR` in
+the desktop command's environment. Screenshot steps inside `cu_batch` are
+transferred the same way. Window geometry, accessibility results and coordinate
+data need no transfer.
 
 ### SSH
 

@@ -33,9 +33,10 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { basename, dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 /** Cordis plugin name used by loader diagnostics. */
@@ -95,7 +96,10 @@ export interface Config {
   scriptDir?: string
   /** Directory for bridge logs and the default screenshot location. */
   stateDir?: string
-  /** Directory screenshots are written to when a call does not name one. */
+  /**
+   * Directory screenshots are written to. A local bridge writes there; with a
+   * `bridgeCommand` the fetched remote frame is saved there on the DSH host.
+   */
   screenshotDir?: string
   /** Per-request budget in milliseconds. Default 60000. */
   requestTimeoutMs?: number
@@ -142,6 +146,14 @@ export interface ResolvedConfig {
   enableInput: boolean
   enableSkill: boolean
   env: Record<string, string>
+}
+
+/** How a screenshot result from an external bridge is made readable locally. */
+export interface ScreenshotTransfer {
+  /** Fetch the frame over the bridge instead of trusting the returned path. */
+  fetch: boolean
+  /** Local directory fetched frames are written to. */
+  directory: string
 }
 
 /** One JSON-RPC request awaiting its response frame. */
@@ -282,6 +294,22 @@ export function packageRoot(): string {
 export function launcherPath(config: ResolvedConfig): string {
   if (config.bridgePath !== undefined) return config.bridgePath
   return join(packageRoot(), LAUNCHER_RELATIVE_PATH)
+}
+
+/**
+ * The directory fetched remote screenshots are written to on the DSH host.
+ *
+ * `screenshotDir` is the explicit choice, `stateDir/screenshots` matches the
+ * bridge's own default, and the OS temp directory is the last resort. The
+ * directory belongs to this process, not the desktop, which is the whole point
+ * of fetching the bytes.
+ * @param config - resolved plugin configuration.
+ * @returns an absolute local directory path.
+ */
+export function transferredScreenshotDir(config: ResolvedConfig): string {
+  if (config.screenshotDir !== undefined) return resolve(config.screenshotDir)
+  if (config.stateDir !== undefined) return resolve(config.stateDir, 'screenshots')
+  return join(tmpdir(), 'dsh-cu-screenshots')
 }
 
 /** One newline-delimited JSON-RPC client over a resident bridge process. */
@@ -746,6 +774,9 @@ export function renderScreenshot(value: unknown): string {
     `backend ${String(value.backend)}; ${pixels}px; logical origin (${origin}) size ${size}`,
     String(value.coordinateNote ?? ''),
   ]
+  if (typeof value.remotePath === 'string' && value.remotePath.length > 0) {
+    lines.push(`Fetched over the remote bridge (desktop copy: ${value.remotePath})`)
+  }
   if (typeof value.reason === 'string' && value.reason.length > 0) lines.push(`warning: ${value.reason}`)
   if (value.sessionLocked === true) {
     lines.push('warning: the session is locked, so this frame shows the lock screen')
@@ -840,9 +871,10 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
     concurrencySafe: true,
     timeoutMs: 90_000,
     description:
-      'Capture the workspace, one window, or one area and save it as a PNG, returning the path plus the '
+      'Capture the workspace, one window, or one area and save it as an image, returning the path plus the '
       + 'logical origin and size of the frame so pixel coordinates can be converted to the global coordinates '
-      + 'that cu_mouse takes. Read the saved file with the read_image tool to look at it. Prefers KWin '
+      + 'that cu_mouse takes. Read the saved file with the read_image tool to look at it. When the bridge is '
+      + 'remote, the frame is fetched over that bridge and the returned path is on this host. Prefers KWin '
       + 'ScreenShot2 and falls back to Spectacle; a uniform single-colour frame is reported as a warning '
       + 'because it means the display is off, the compositor is not rendering, or the session is locked. '
       + 'Pass waitFor to capture an application that is still starting: the call waits for its window and '
@@ -855,7 +887,12 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
       y: { type: 'integer', description: 'For target=area: top edge in global logical coordinates.' },
       width: { type: 'integer', description: 'For target=area: width in logical pixels.' },
       height: { type: 'integer', description: 'For target=area: height in logical pixels.' },
-      saveTo: { type: 'string', description: 'File or directory to write. Defaults to the plugin screenshot directory.' },
+      saveTo: {
+        type: 'string',
+        description: 'File or directory to write. Defaults to the plugin screenshot directory. With a remote '
+          + 'bridge this names the desktop copy; the fetched local copy keeps its filename under the local '
+          + 'screenshot directory.',
+      },
       maxEdge: { type: 'integer', description: 'Downscale so the longer edge is at most this many pixels; 0 keeps full size.' },
       format: { type: 'string', enum: ['jpeg', 'png'], description: 'Output encoding. jpeg (default) encodes ~15x faster than png; use png only for pixel-exact work.' },
       includeCursor: { type: 'boolean', description: 'Draw the pointer into the capture.' },
@@ -1118,15 +1155,117 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
   },
 ]
 
+const SCREENSHOT_MEDIA_EXTENSIONS: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+}
+
+/** A safe local filename for one frame fetched from the other side of the bridge. */
+function fetchedScreenshotName(sourcePath: unknown, mediaType: unknown): string {
+  const remote = typeof sourcePath === 'string' ? basename(sourcePath) : ''
+  let stem = remote.replace(/\.[^.]*$/u, '').replace(/[^\w.-]+/gu, '_')
+  if (stem.length === 0 || stem === '.' || stem === '..') stem = 'dsh-cu-screenshot'
+  const preferred = typeof mediaType === 'string' ? SCREENSHOT_MEDIA_EXTENSIONS[mediaType] : undefined
+  const fallback = typeof sourcePath === 'string' ? extname(sourcePath).toLowerCase() : ''
+  return `${stem}${preferred ?? (fallback.length > 0 ? fallback : '.jpg')}`
+}
+
+/**
+ * Write one inline screenshot frame to the DSH host.
+ *
+ * The bridge's `inline` option returns the image bytes in its JSON response;
+ * this turns them into an ordinary local file so `read_image` and the rest of
+ * the tool surface keep working unchanged. The base64 field is removed before
+ * the value reaches the model. Existing local files are never overwritten.
+ * @param value - one screenshot result, with `inlineData` from the bridge.
+ * @param directory - local directory for fetched frames.
+ * @returns the same result with a local `path` and the desktop path retained.
+ */
+function writeFetchedScreenshot(value: unknown, directory: string): unknown {
+  if (!isRecord(value) || typeof value.inlineData !== 'string') {
+    throw new BridgeError(
+      'the remote bridge returned a screenshot without image bytes; run a matching dsh-cu bridge on the '
+      + 'desktop (it must support the screenshot inline option)',
+      'SCREENSHOT_TRANSFER_UNSUPPORTED',
+    )
+  }
+  const remotePath = typeof value.path === 'string' ? value.path : undefined
+  const data = Buffer.from(value.inlineData, 'base64')
+  const name = fetchedScreenshotName(remotePath, value.mediaType)
+  let destination = join(directory, name)
+  try {
+    mkdirSync(directory, { recursive: true })
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        writeFileSync(destination, data, { flag: 'wx' })
+        break
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || attempt >= 100) throw error
+        const extension = extname(name)
+        destination = join(directory, `${name.slice(0, -extension.length)}-${String(attempt)}${extension}`)
+      }
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new BridgeError(
+      `the remote screenshot${remotePath === undefined ? '' : ` at ${remotePath}`} could not be written `
+      + `under ${directory}: ${detail}`,
+      'SCREENSHOT_LOCAL_WRITE_FAILED',
+    )
+  }
+  const transferred: Record<string, unknown> = { ...value }
+  delete transferred.inlineData
+  transferred.path = destination
+  transferred.fetched = true
+  if (remotePath !== undefined) transferred.remotePath = remotePath
+  return transferred
+}
+
+/** Add the bridge-side `inline` request to a screenshot or batch payload. */
+function requestScreenshotBytes(spec: ToolSpec, payload: Record<string, unknown>): Record<string, unknown> {
+  if (spec.suffix === 'screenshot') return { ...payload, inline: true }
+  if (spec.suffix !== 'batch' || !Array.isArray(payload.steps)) return payload
+  return {
+    ...payload,
+    steps: payload.steps.map((step) => {
+      if (!isRecord(step) || step.op !== 'screenshot') return step
+      const args = isRecord(step.args) ? step.args : {}
+      return { ...step, args: { ...args, inline: true } }
+    }),
+  }
+}
+
+/** Localize every successful screenshot frame in a screenshot or batch value. */
+function transferScreenshotResults(spec: ToolSpec, value: unknown, directory: string): unknown {
+  if (spec.suffix === 'screenshot') return writeFetchedScreenshot(value, directory)
+  if (spec.suffix !== 'batch' || !isRecord(value) || !Array.isArray(value.results)) return value
+  return {
+    ...value,
+    results: value.results.map((entry) => {
+      if (!isRecord(entry) || entry.op !== 'screenshot' || entry.ok !== true || !isRecord(entry.result)) {
+        return entry
+      }
+      return { ...entry, result: writeFetchedScreenshot(entry.result, directory) }
+    }),
+  }
+}
+
 /**
  * Build one registry-ready tool definition from a specification.
  * @param spec - the tool specification.
  * @param client - the resident bridge client.
  * @param prefix - tool-name prefix.
  * @param launchTimeoutMs - budget for the launching tool.
+ * @param transfer - remote screenshot transfer settings; omitted for a local bridge.
  * @returns the definition to register.
  */
-export function buildDefinition(spec: ToolSpec, client: BridgeClient, prefix: string, launchTimeoutMs: number): unknown {
+export function buildDefinition(
+  spec: ToolSpec,
+  client: BridgeClient,
+  prefix: string,
+  launchTimeoutMs: number,
+  transfer?: ScreenshotTransfer,
+): unknown {
   const timeoutMs = spec.suffix === 'launch' ? launchTimeoutMs : spec.timeoutMs
   return {
     name: `${prefix}${spec.suffix}`,
@@ -1144,8 +1283,13 @@ export function buildDefinition(spec: ToolSpec, client: BridgeClient, prefix: st
     ...timeoutMs === undefined ? {} : { timeoutMs },
     isConcurrencySafe: () => spec.concurrencySafe,
     async execute(args: Record<string, unknown>, exec: { signal: AbortSignal }): Promise<unknown> {
-      const payload = spec.toPayload === undefined ? defined(args) : spec.toPayload(defined(args))
-      return await client.request(spec.op, payload, { signal: exec.signal, timeoutMs })
+      const base = spec.toPayload === undefined ? defined(args) : spec.toPayload(defined(args))
+      if (transfer?.fetch === true) {
+        const payload = requestScreenshotBytes(spec, base)
+        const value = await client.request(spec.op, payload, { signal: exec.signal, timeoutMs })
+        return transferScreenshotResults(spec, value, transfer.directory)
+      }
+      return await client.request(spec.op, base, { signal: exec.signal, timeoutMs })
     },
   }
 }
@@ -1171,6 +1315,9 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<()
   const resolved = resolveConfig(config)
   const launcher = launcherPath(resolved)
   const client = new BridgeClient(resolved, launcher)
+  const transfer = resolved.bridgeCommand === undefined
+    ? undefined
+    : { fetch: true, directory: transferredScreenshotDir(resolved) }
   const disposers: Array<() => void> = []
 
   const validator = await loadHarnessValidator()
@@ -1189,7 +1336,7 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<()
   for (const spec of TOOL_SPECS) {
     if (broken.has(spec.suffix)) continue
     if (spec.mutating === true && !resolved.enableInput) continue
-    const definition = buildDefinition(spec, client, resolved.toolPrefix, resolved.launchTimeoutMs)
+    const definition = buildDefinition(spec, client, resolved.toolPrefix, resolved.launchTimeoutMs, transfer)
     disposers.push(ctx.tools.register(definition))
   }
   const skipped = TOOL_SPECS.filter((spec) => broken.has(spec.suffix)).map((spec) => spec.suffix)
@@ -1266,6 +1413,10 @@ Your own turn latency dominates every real-time task; the tools are fast.
   PNG); pass \`format: "png"\` only when exact pixels matter, and \`maxEdge\` to
   shrink what you read back. Prefer \`cu_a11y_invoke\` over pixel hunting when an
   app publishes a tree.
+* **Remote frames.** When the desktop is reached through a remote bridge,
+  \`cu_screenshot\` fetches the frame over that bridge and returns a path on this
+  host, so \`read_image\` works without a shared filesystem. Screenshot steps
+  inside \`cu_batch\` take the same route.
 * **ScreenShot2 must be authorized** (\`tools/authorize-screenshot.sh\`).
   \`cu_status\` reports the backend; Spectacle costs ~560 ms a frame, ScreenShot2
   ~25 ms.
