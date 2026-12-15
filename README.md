@@ -346,6 +346,13 @@ server command (or its wrapper), not to the DSH-side config. The bridge's
 diagnostic stderr goes to the tailcat server's stderr; protocol errors still
 arrive in the JSON response.
 
+**Remote screenshots need a file path both hosts can see.** `cu_screenshot` saves
+the image on the desktop and the tool result names that path. When the DSH host
+cannot read it, a later `read_image` fails; copy the file over with a
+file-transfer tool (for example dsh-remote's `rw_download` into the local mirror)
+or point `saveTo`/`screenshotDir` at a shared directory. Window geometry,
+accessibility results and coordinate data need no transfer.
+
 ### SSH
 
 The same seam works over SSH, which adds host authentication on top of the
