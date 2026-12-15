@@ -61,6 +61,15 @@ export interface Config {
     /** Absolute path to the launcher, when it was moved out of this package. */
     bridgePath?: string;
     /**
+     * Argv of an external bridge process, when the bridge does not run from this
+     * package. The command must speak the bridge protocol on stdio (`--serve` for
+     * the bundled launcher). The first element is the executable; the rest are
+     * passed verbatim. A tailcat client that reaches
+     * `tailcat serve exec -- dsh-cu-bridge --serve` is one example. Mutually
+     * exclusive with `bridgePath`.
+     */
+    bridgeCommand?: string[];
+    /**
      * Directory KWin can read for the temporary scripts window control needs.
      * Set this when the harness runs with a private `/tmp` (a sandbox), because
      * KWin is a different process and cannot see a private mount.
@@ -103,6 +112,7 @@ export interface PluginContext {
 export interface ResolvedConfig {
     python: string;
     bridgePath: string | undefined;
+    bridgeCommand: string[] | undefined;
     scriptDir: string | undefined;
     stateDir: string | undefined;
     screenshotDir: string | undefined;

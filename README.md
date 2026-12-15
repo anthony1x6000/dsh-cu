@@ -275,6 +275,7 @@ matches on the executable path. Point `DSH_CU_PYTHON` at a dedicated interpreter
   config:
     python: python3                       # interpreter for the bridge
     bridgePath: /opt/dsh-cu/bin/dsh-cu-bridge
+    # bridgeCommand: [tailcat, 'tc...']    # external bridge argv; replaces bridgePath
     scriptDir: /home/me/.cache/dsh-cu/kwin-scripts   # must be readable by KWin
     stateDir: /home/me/.local/state/dsh-cu
     screenshotDir: /home/me/Pictures/dsh-cu
@@ -289,10 +290,84 @@ matches on the executable path. Point `DSH_CU_PYTHON` at a dedicated interpreter
 Environment equivalents: `DSH_CU_PYTHON`, `DSH_CU_SCRIPT_DIR`, `DSH_CU_STATE_DIR`,
 `DSH_CU_SCREENSHOT_DIR`.
 
+`bridgePath` and `bridgeCommand` are alternatives. `bridgePath` runs the bundled
+launcher (or a moved copy of it); `bridgeCommand` spawns any argv that speaks the
+same newline-delimited JSON protocol on stdin/stdout. The two cannot both be
+set. Every element of `bridgeCommand` is one argv token — quote a numeric port in
+YAML (`"47821"`).
+
 `enableInput: false` registers only the observation tools (`status`, `windows`,
 `window action=info`, `screenshot`, `a11y_*`, `flatpak`) and drops the six
 mutating ones (`window`, `mouse`, `keyboard`, `a11y_invoke`, `launch`,
 `clipboard`).
+
+## Remote desktop over a tunnel
+
+`bridgeCommand` lets the Python bridge run on the desktop while DSH runs
+somewhere else. The command replaces `bin/dsh-cu-bridge --serve`; it must keep
+the bridge process (or its transport) resident for the session and carry the
+JSON frames on stdout with diagnostics on stderr.
+
+### tailcat
+
+[tailcat](https://github.com/tailscale/tailcat) carries TCP over Tailscale's
+WireGuard data plane without a control plane or `tailscaled`. Its `exec` service
+runs a command per connection with the connection as stdio, which fits this
+bridge: the bridge is resident for the lifetime of the DSH-side connection and a
+new one is started after a reconnect.
+
+On the desktop, **inside the graphical session** (so `WAYLAND_DISPLAY`,
+`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` and the rest of the session
+environment are present), install the tailcat server key and run:
+
+```bash
+tailcat serve --allow=nodekey:<client-public-key> exec -- /opt/dsh-cu/bin/dsh-cu-bridge --serve
+```
+
+The server prints a `tc...` address. Restrict clients with `--allow` (generate a
+client key with `tailcat genkey --client`); without it the address is the only
+credential, and it grants control of the desktop. On the DSH host configure the
+client side:
+
+```yaml
+- id: dsh-cu
+  config:
+    bridgeCommand: [tailcat, 'tc...']
+    # if the client key is not client-default:
+    # bridgeCommand: [tailcat, '--key=/home/dsh/.config/tailcat/keys/client-default.private.json', 'tc...']
+```
+
+`tailcat <address>` uses its default port 1, which the `exec` service carries;
+the port argument is only needed when the server maps that service elsewhere.
+KWin, AT-SPI and the session bus are reached on the **desktop**, so the server
+command's environment is what matters. `DSH_CU_STATE_DIR`, `DSH_CU_SCREENSHOT_DIR`
+and the other `DSH_CU_*` values for a remote bridge therefore belong to the
+server command (or its wrapper), not to the DSH-side config. The bridge's
+diagnostic stderr goes to the tailcat server's stderr; protocol errors still
+arrive in the JSON response.
+
+### SSH
+
+The same seam works over SSH, which adds host authentication on top of the
+tunnel. Ensure the remote host has dsh-cu installed and can reach its graphical
+session, then use an argv such as:
+
+```yaml
+- id: dsh-cu
+  config:
+    bridgeCommand:
+      - ssh
+      - -T
+      - -o
+      - BatchMode=yes
+      - user@desktop
+      - /opt/dsh-cu/bin/dsh-cu-bridge
+      - --serve
+```
+
+With a tailcat-served SSH port, add the usual `-o ProxyCommand=...` (or use a
+`~/.ssh/config` Host block) to that argv. Run the remote command in the desktop
+session for the same environment reasons as above.
 
 ## Pitfalls
 
@@ -462,3 +537,5 @@ The bridge is spawned once (`--serve`) on first tool use and kept resident: the
 EIS handshake and PyGObject's per-process D-Bus binding both want a long-lived
 process. `bin/dsh-cu-bridge` is also usable directly
 (`bin/dsh-cu-bridge --detect`, `--ops`, or `window.list '{"app":"brave"}'`).
+With `bridgeCommand`, the resident process is a connector (such as a tailcat
+client or `ssh -T`) that carries the same protocol to a bridge on the desktop.
