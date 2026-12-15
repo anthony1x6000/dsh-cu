@@ -231,20 +231,24 @@ def op_screenshot(args: dict[str, Any]) -> dict[str, Any]:
         "image_format": _str(args, "format", "jpeg"),
     }
     if target == "workspace":
-        return shot.capture_workspace(**common)
-    if target == "window":
-        return shot.capture_window(
+        result = shot.capture_workspace(**common)
+    elif target == "window":
+        result = shot.capture_window(
             window_id=_str(args, "windowId"), app=_str(args, "app"), **common
         )
-    if target == "area":
-        return shot.capture_area(
+    elif target == "area":
+        result = shot.capture_area(
             x=_int(args, "x"),
             y=_int(args, "y"),
             width=_int(args, "width"),
             height=_int(args, "height"),
             **common,
         )
-    raise BridgeError(f"unknown screenshot target {target!r}", "BAD_ARGUMENT")
+    else:
+        raise BridgeError(f"unknown screenshot target {target!r}", "BAD_ARGUMENT")
+    if _bool(args, "inline"):
+        return shot.inline_image(result)
+    return result
 
 
 # --- input -------------------------------------------------------------------

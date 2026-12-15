@@ -22,6 +22,7 @@ Copyright (c) 2026 Byeonghoon Yoo) — see NOTICE.
 
 from __future__ import annotations
 
+import base64
 import os
 import select
 import shutil
@@ -320,6 +321,7 @@ def _screenshot_dir() -> Path:
 
 _EXTENSION = {"jpeg": ".jpg", "png": ".png"}
 _JPEG_QUALITY = 85
+_MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 
 
 def _save(image: Any, path: Path) -> None:
@@ -328,6 +330,31 @@ def _save(image: Any, path: Path) -> None:
         image.convert("RGB").save(path, "JPEG", quality=_JPEG_QUALITY)
     else:
         image.save(path, "PNG")
+
+
+def inline_image(result: dict[str, Any]) -> dict[str, Any]:
+    """Return a screenshot result with its saved file carried as base64.
+
+    A bridge on the other side of a tunnel has no filesystem shared with the
+    DSH host, so a path alone is useless there. The local path still stays in
+    the result for diagnostics; ``inlineData`` and ``mediaType`` let the plugin
+    write a real local copy before the model reads it. Only remote callers ask
+    for this, because a local bridge can just return the path.
+    """
+    path = Path(str(result.get("path", "")))
+    media_type = _MEDIA_TYPES.get(path.suffix.lower())
+    if media_type is None:
+        raise BridgeError(
+            f"screenshot path has no supported image extension: {path}", "SCREENSHOT_READ_FAILED"
+        )
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise BridgeError(f"cannot read screenshot {path}: {exc}", "SCREENSHOT_READ_FAILED") from exc
+    enriched = dict(result)
+    enriched["inlineData"] = base64.b64encode(data).decode("ascii")
+    enriched["mediaType"] = media_type
+    return enriched
 
 
 def _target_path(save_to: str | None, kind: str, image_format: str = "jpeg") -> Path:
