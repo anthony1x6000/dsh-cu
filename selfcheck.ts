@@ -249,6 +249,41 @@ process.stdin.on('data', (chunk) => {
       process.stdout.write(JSON.stringify({ id: request.id, ok: true, result: { argv: process.argv.slice(2) } }) + '\\n')
       continue
     }
+    if (request.op === 'screenshot') {
+      const result = {
+        path: '/remote/desk.jpg',
+        backend: 'screenshot2',
+        pixels: [10, 10],
+        logical: { origin: [0, 0], size: [10, 10] },
+      }
+      if (request.args && request.args.inline === true) {
+        result.inlineData = Buffer.from('remote-jpeg').toString('base64')
+        result.mediaType = 'image/jpeg'
+      }
+      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result }) + '\\n')
+      continue
+    }
+    if (request.op === 'batch') {
+      const steps = Array.isArray(request.args && request.args.steps) ? request.args.steps : []
+      const results = steps.map((step) => {
+        if (!step || step.op !== 'screenshot') {
+          return { op: step.op, ok: true, result: { op: step.op, args: step.args } }
+        }
+        const result = {
+          path: '/remote/batch.jpg',
+          backend: 'screenshot2',
+          pixels: [10, 10],
+          logical: { origin: [0, 0], size: [10, 10] },
+        }
+        if (step.args && step.args.inline === true) {
+          result.inlineData = Buffer.from('batch-jpeg').toString('base64')
+          result.mediaType = 'image/jpeg'
+        }
+        return { op: 'screenshot', ok: true, result }
+      })
+      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result: { results, failedAt: null } }) + '\\n')
+      continue
+    }
     // Split one frame across two writes to prove the client frames on newlines.
     const frame = JSON.stringify({ id: request.id, ok: true, result: { op: request.op, args: request.args } }) + '\\n'
     process.stdout.write(frame.slice(0, 5))
@@ -275,6 +310,78 @@ const commandConfig = resolveConfig({
 const commandClient = new BridgeClient(commandConfig, join(scratch, 'missing-launcher'))
 assert.deepEqual(await commandClient.request('argv', {}), { argv: ['alpha', '--beta'] })
 await commandClient.dispose()
+
+// --- remote screenshot transfer ----------------------------------------------
+
+interface ScreenshotTool {
+  execute(args: Record<string, unknown>, exec: { signal: AbortSignal }): Promise<Record<string, unknown>>
+}
+
+const signal = new AbortController().signal
+
+// A bridgeCommand means the desktop may be another machine. The bridge returns
+// the frozen frame inline, and the plugin writes it under the local
+// screenshotDir so the model's read_image sees a path this host can open.
+const remoteShots = join(scratch, 'remote-screenshots')
+const remoteContext = fakeContext()
+const remoteTeardown: unknown = await apply(remoteContext.ctx, {
+  bridgeCommand: [process.execPath, fakeLauncher],
+  screenshotDir: remoteShots,
+  requestTimeoutMs: 3_000,
+  enableSkill: false,
+})
+const remoteShot = remoteContext.registered.find((tool) => tool.name === 'cu_screenshot') as unknown as ScreenshotTool
+const remoteResult = await remoteShot.execute({ target: 'workspace' }, { signal })
+const remoteLocalPath = remoteResult.path as string
+assert.ok(remoteLocalPath.startsWith(remoteShots), 'the fetched frame must land under the local screenshotDir')
+assert.equal(readFileSync(remoteLocalPath, 'utf8'), 'remote-jpeg', 'the fetched bytes must be the bridge bytes')
+assert.equal(remoteResult.inlineData, undefined, 'the base64 wire field must not reach the model')
+assert.equal(remoteResult.remotePath, '/remote/desk.jpg', 'the desktop path stays available for diagnostics')
+assert.match(renderScreenshot(remoteResult), /over the remote bridge/, 'the model must be told the frame was transferred')
+
+// A screenshot inside cu_batch takes the same route: steps get inline:true and
+// each returned frame is written locally before the batch result is rendered.
+const remoteBatch = remoteContext.registered.find((tool) => tool.name === 'cu_batch') as unknown as ScreenshotTool
+const batchResult = await remoteBatch.execute({ steps: [{ op: 'screenshot', args: {} }] }, { signal })
+const batchEntries = (batchResult as { results: Array<{ result: Record<string, unknown> }> }).results
+const batchLocalPath = batchEntries[0].result.path as string
+assert.ok(batchLocalPath.startsWith(remoteShots), 'a batched frame must also be saved locally')
+assert.equal(readFileSync(batchLocalPath, 'utf8'), 'batch-jpeg')
+assert.equal(batchEntries[0].result.inlineData, undefined)
+await (remoteTeardown as () => Promise<void>)()
+
+// A plain bridgePath is the local desktop: nothing is fetched or copied.
+const localShots = join(scratch, 'local-screenshots')
+const localContext = fakeContext()
+const localTeardown: unknown = await apply(localContext.ctx, {
+  bridgePath: fakeLauncher,
+  screenshotDir: localShots,
+  requestTimeoutMs: 3_000,
+  enableSkill: false,
+})
+const localShot = localContext.registered.find((tool) => tool.name === 'cu_screenshot') as unknown as ScreenshotTool
+const localResult = await localShot.execute({ target: 'workspace' }, { signal })
+assert.equal(localResult.path, '/remote/desk.jpg', 'a local bridge keeps the path the bridge wrote')
+assert.equal(localResult.remotePath, undefined)
+assert.equal(existsSync(localShots), false, 'a local bridge must not create a download directory')
+await (localTeardown as () => Promise<void>)()
+
+// Without screenshotDir, stateDir is the local home for fetched frames.
+const remoteState = join(scratch, 'remote-state')
+const stateContext = fakeContext()
+const stateTeardown: unknown = await apply(stateContext.ctx, {
+  bridgeCommand: [process.execPath, fakeLauncher],
+  stateDir: remoteState,
+  requestTimeoutMs: 3_000,
+  enableSkill: false,
+})
+const stateShot = stateContext.registered.find((tool) => tool.name === 'cu_screenshot') as unknown as ScreenshotTool
+const stateResult = await stateShot.execute({ target: 'workspace' }, { signal })
+assert.ok(
+  (stateResult.path as string).startsWith(join(remoteState, 'screenshots')),
+  'fetched screenshots default to stateDir/screenshots',
+)
+await (stateTeardown as () => Promise<void>)()
 
 await assert.rejects(
   () => fakeClient.request('fail', {}),

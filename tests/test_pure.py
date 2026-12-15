@@ -593,6 +593,58 @@ class ScreenshotFormatTests(unittest.TestCase):
                 self.assertEqual((Path(scratch) / name).read_bytes()[: len(magic)], magic)
 
 
+class InlineScreenshotTests(unittest.TestCase):
+    """A remote bridge returns the frame bytes; the DSH host writes the local copy."""
+
+    def test_inline_data_is_base64_with_the_media_type(self) -> None:
+        import base64
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "frame.jpg"
+            path.write_bytes(b"\xff\xd8remote-jpeg")
+            original = {"path": str(path), "backend": "screenshot2"}
+            enriched = shot.inline_image(original)
+            self.assertEqual(enriched["inlineData"], base64.b64encode(path.read_bytes()).decode("ascii"))
+            self.assertEqual(enriched["mediaType"], "image/jpeg")
+            self.assertEqual(enriched["backend"], "screenshot2")
+            self.assertNotIn("inlineData", original, "the caller's result must not be mutated")
+
+    def test_media_type_follows_the_saved_file(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as scratch:
+            for suffix, media_type in ((".jpeg", "image/jpeg"), (".png", "image/png")):
+                path = Path(scratch) / f"frame{suffix}"
+                path.write_bytes(b"bytes")
+                self.assertEqual(shot.inline_image({"path": str(path)})["mediaType"], media_type)
+
+    def test_a_missing_file_is_a_routable_failure(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as scratch:
+            with self.assertRaises(rpc.BridgeError) as ctx:
+                shot.inline_image({"path": f"{scratch}/gone.png"})
+            self.assertEqual(ctx.exception.code, "SCREENSHOT_READ_FAILED")
+
+    def test_the_screenshot_op_inlines_when_asked(self) -> None:
+        import base64
+        import tempfile
+
+        from dsh_cu_bridge import __main__ as bridge
+
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "frame.png"
+            path.write_bytes(b"\x89PNGremote")
+            original = shot.capture_workspace
+            shot.capture_workspace = lambda **_: {"path": str(path), "backend": "screenshot2"}  # type: ignore[assignment]
+            self.addCleanup(setattr, shot, "capture_workspace", original)
+            frame = bridge.dispatch({"id": 1, "op": "screenshot", "args": {"target": "workspace", "inline": True}})
+            self.assertTrue(frame["ok"], frame)
+            self.assertEqual(frame["result"]["inlineData"], base64.b64encode(path.read_bytes()).decode("ascii"))
+            self.assertEqual(frame["result"]["mediaType"], "image/png")
+
+
 if __name__ == "__main__":
     unittest.main()
 
