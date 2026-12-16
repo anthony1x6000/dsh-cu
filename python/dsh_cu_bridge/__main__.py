@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import atspi, clipboard, eis, flatpak, keys, kwin, rpc, shot, status, wait
+from . import atspi, clipboard, eis, flatpak, keys, kwin, rpc, shot, status, wait, wake
 from .rpc import BridgeError
 
 OPS: dict[str, Callable[[dict[str, Any]], Any]] = {}
@@ -774,6 +774,10 @@ def dispatch(request: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(args, dict):
         return rpc.failure(request_id, BridgeError("args must be an object", "BAD_ARGUMENT"))
     started = time.monotonic()
+    if wake.needs_wake(str(name)):
+        # The desktop may have blanked while the agent was idle. Wake it before
+        # the first capture or input instead of handing back a black frame.
+        wake.ensure_awake()
     try:
         frame = rpc.ok(request_id, handler(args))
     except BaseException as exc:  # noqa: BLE001 - every failure is a frame, never a crash

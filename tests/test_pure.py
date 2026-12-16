@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
-from dsh_cu_bridge import atspi, eis, flatpak, keys, kwin, leases, rpc, session, shot, wait  # noqa: E402
+from dsh_cu_bridge import atspi, eis, flatpak, keys, kwin, leases, rpc, session, shot, wait, wake  # noqa: E402
 
 
 def _window_matches(window: dict, **filters: str) -> bool:
@@ -1007,3 +1007,96 @@ class BatchTests(unittest.TestCase):
     def test_an_empty_or_malformed_batch_is_refused(self) -> None:
         self.assertEqual(self.run_batch([])["error"]["code"], "BAD_ARGUMENT")
         self.assertEqual(self.run_batch(["a"])["error"]["code"], "BAD_ARGUMENT")
+
+
+class WakeTests(unittest.TestCase):
+    """The display wakes for desktop use, not for every bridge call."""
+
+    def test_probes_do_not_wake(self) -> None:
+        for name in ("status", "shutdown", "sleep", "window.list", "pointer.position", "clipboard", "a11y.tree"):
+            self.assertFalse(wake.needs_wake(name), name)
+
+    def test_desktop_use_wakes(self) -> None:
+        for name in ("screenshot", "mouse", "keyboard", "window.control", "app.launch", "a11y.invoke", "batch"):
+            self.assertTrue(wake.needs_wake(name), name)
+
+    def test_command_prefers_qdbus6_and_falls_back_to_busctl(self) -> None:
+        def only_qdbus(name):
+            return "/usr/bin/qdbus6" if name == "qdbus6" else None
+
+        def only_busctl(name):
+            return "/usr/bin/busctl" if name == "busctl" else None
+
+        self.assertEqual(
+            wake.command(only_qdbus),
+            ["qdbus6", "org.kde.Solid.PowerManagement", "/org/kde/Solid/PowerManagement", "wakeup"],
+        )
+        self.assertEqual(
+            wake.command(only_busctl),
+            ["busctl", "--user", "call", "org.kde.Solid.PowerManagement", "/org/kde/Solid/PowerManagement",
+             "org.kde.Solid.PowerManagement", "wakeup"],
+        )
+        self.assertIsNone(wake.command(lambda name: None))
+
+    def test_disabled_environment_skips_the_wake(self) -> None:
+        calls: list[tuple] = []
+        outcome = wake.ensure_awake(
+            env={"DSH_CU_WAKE": "off"},
+            which=lambda name: "/usr/bin/qdbus6",
+            runner=lambda *args, **kwargs: calls.append(args),
+        )
+        self.assertEqual(outcome, "disabled")
+        self.assertEqual(calls, [])
+
+    def test_a_missing_tool_reports_unavailable(self) -> None:
+        self.assertEqual(wake.ensure_awake(env={}, which=lambda name: None), "unavailable")
+
+    def test_a_failed_wake_is_reported_not_raised(self) -> None:
+        def runner(argv, **kwargs):
+            self.assertIn("wakeup", argv)
+            return type("Completed", (), {"returncode": 1})()
+
+        self.assertEqual(
+            wake.ensure_awake(env={}, which=lambda name: "/usr/bin/qdbus6", runner=runner),
+            "failed",
+        )
+
+        def raising(argv, **kwargs):
+            raise OSError("session bus is gone")
+
+        self.assertEqual(
+            wake.ensure_awake(env={}, which=lambda name: "/usr/bin/qdbus6", runner=raising),
+            "failed",
+        )
+
+    def test_a_successful_wake_reports_awake(self) -> None:
+        def runner(argv, **kwargs):
+            return type("Completed", (), {"returncode": 0})()
+
+        self.assertEqual(
+            wake.ensure_awake(env={}, which=lambda name: "/usr/bin/qdbus6", runner=runner),
+            "awake",
+        )
+
+    def test_dispatch_wakes_for_a_desktop_op_but_not_for_status(self) -> None:
+        from unittest import mock
+
+        from dsh_cu_bridge import __main__ as bridge
+
+        with mock.patch.object(wake, "ensure_awake", return_value="awake") as ensure:
+            bridge.OPS["_wake_test"] = lambda args: {"ok": True}
+            try:
+                frame = bridge.dispatch({"id": 1, "op": "_wake_test", "args": {}})
+            finally:
+                del bridge.OPS["_wake_test"]
+            self.assertTrue(frame["ok"])
+            self.assertEqual(ensure.call_count, 1)
+
+        with mock.patch.object(wake, "ensure_awake", return_value="awake") as ensure:
+            original = bridge.OPS["status"]
+            bridge.OPS["status"] = lambda args: {}
+            try:
+                bridge.dispatch({"id": 1, "op": "status", "args": {}})
+            finally:
+                bridge.OPS["status"] = original
+            ensure.assert_not_called()
