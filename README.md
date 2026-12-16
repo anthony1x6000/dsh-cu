@@ -290,6 +290,13 @@ matches on the executable path. Point `DSH_CU_PYTHON` at a dedicated interpreter
 Environment equivalents: `DSH_CU_PYTHON`, `DSH_CU_SCRIPT_DIR`, `DSH_CU_STATE_DIR`,
 `DSH_CU_SCREENSHOT_DIR`.
 
+The bridge wakes a blanked KDE display before every operation that needs it
+(`DSH_CU_WAKE=off` disables this). Probes such as `status`, `windows` and the
+accessibility tree queries do not wake it. Waking uses PowerDevil's `wakeup`
+method through `qdbus6`, falling back to `busctl --user`; if neither tool or the
+session bus is available the operation still runs, it just may capture a black
+screen.
+
 `bridgePath` and `bridgeCommand` are alternatives. `bridgePath` runs the bundled
 launcher (or a moved copy of it); `bridgeCommand` spawns any argv that speaks the
 same newline-delimited JSON protocol on stdin/stdout. The two cannot both be
@@ -385,7 +392,11 @@ session for the same environment reasons as above.
   `sessionLocked`. Input lands on the lock screen and screenshots show it; unlock
   before driving applications.
 * **Display off.** An idle session can blank the output, and captures come back a
-  uniform colour. Synthetic input usually wakes it.
+  uniform colour. The bridge asks PowerDevil to wake the display before any
+  operation that needs it; synthetic input also wakes it. If the desktop is
+  still black, check that `DSH_CU_WAKE` is not `off`, that the bridge runs in
+  the graphical session with `DBUS_SESSION_BUS_ADDRESS`, and that `qdbus6` or
+  `busctl` exists on the desktop.
 * **Sandboxed callers.** The plugin belongs in the DSH server process, which is
   not sandboxed. If the bridge is instead driven from a sandboxed shell (the DSH
   bash tool bind-mounts the filesystem read-only), three things break and are
