@@ -1021,8 +1021,12 @@ class WakeTests(unittest.TestCase):
             self.assertTrue(wake.needs_wake(name), name)
 
     def test_command_prefers_qdbus6_and_falls_back_to_busctl(self) -> None:
-        only_qdbus = lambda name: "/usr/bin/qdbus6" if name == "qdbus6" else None
-        only_busctl = lambda name: "/usr/bin/busctl" if name == "busctl" else None
+        def only_qdbus(name):
+            return "/usr/bin/qdbus6" if name == "qdbus6" else None
+
+        def only_busctl(name):
+            return "/usr/bin/busctl" if name == "busctl" else None
+
         self.assertEqual(
             wake.command(only_qdbus),
             ["qdbus6", "org.kde.Solid.PowerManagement", "/org/kde/Solid/PowerManagement", "wakeup"],
@@ -1066,7 +1070,9 @@ class WakeTests(unittest.TestCase):
         )
 
     def test_a_successful_wake_reports_awake(self) -> None:
-        runner = lambda argv, **kwargs: type("Completed", (), {"returncode": 0})()
+        def runner(argv, **kwargs):
+            return type("Completed", (), {"returncode": 0})()
+
         self.assertEqual(
             wake.ensure_awake(env={}, which=lambda name: "/usr/bin/qdbus6", runner=runner),
             "awake",
