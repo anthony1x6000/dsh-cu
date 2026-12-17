@@ -5,7 +5,7 @@
 # desktop-session.sh as an unprivileged user. KWin renders in software
 # (llvmpipe) only through /dev/udmabuf; without it ScreenShot2 crashes KWin.
 set -euo pipefail
-DSH_VERSION="${DSH_VERSION:-0.2.2-rc.5}"
+DSH_VERSION="${DSH_VERSION:-0.3.0-rc.2}"
 
 dnf -y -q install --setopt=install_weak_deps=False \
   tar xz git procps-ng util-linux which findutils libcap gdb \
