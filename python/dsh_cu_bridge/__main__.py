@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import atspi, clipboard, eis, flatpak, keys, kwin, rpc, shot, status, wait, wake
+from . import atspi, clipboard, eis, flatpak, idle, keys, kwin, rpc, shot, status, wait, wake
 from .rpc import BridgeError
 
 OPS: dict[str, Callable[[dict[str, Any]], Any]] = {}
@@ -804,6 +804,9 @@ def serve() -> int:
 
 
 def _serve_requests(responses: Any) -> int:
+    # A remote desktop is expected to power its display off while nobody is
+    # using it; the wake path below lights it again for the next operation.
+    idle.ensure_idle_screen_off()
     for line in sys.stdin:
         stripped = line.strip()
         if stripped == "":

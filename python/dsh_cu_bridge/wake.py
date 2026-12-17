@@ -57,15 +57,23 @@ def enabled(env: Mapping[str, str] | None = None) -> bool:
 def command(
     which: Callable[[str], str | None] = shutil.which,
 ) -> list[str] | None:
-    """The argv that wakes KDE's display, or None when no supported tool exists.
+    """The argv that wakes KDE's display, or None when no supported tool exists."""
+    return power_command(POWER_METHOD, which)
+
+
+def power_command(
+    method: str,
+    which: Callable[[str], str | None] = shutil.which,
+) -> list[str] | None:
+    """The argv that calls a PowerDevil method, or None when no supported tool exists.
 
     qdbus6 is preferred (Qt 6, the toolkit of the session being driven);
     busctl covers a session without the Qt tools.
     """
     if which("qdbus6"):
-        return ["qdbus6", POWER_SERVICE, POWER_PATH, POWER_METHOD]
+        return ["qdbus6", POWER_SERVICE, POWER_PATH, method]
     if which("busctl"):
-        return ["busctl", "--user", "call", POWER_SERVICE, POWER_PATH, POWER_SERVICE, POWER_METHOD]
+        return ["busctl", "--user", "call", POWER_SERVICE, POWER_PATH, POWER_SERVICE, method]
     return None
 
 

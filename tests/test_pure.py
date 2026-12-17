@@ -12,6 +12,7 @@ The live behaviour is covered separately by tests/integration.py.
 
 from __future__ import annotations
 
+import io
 import os
 import sys
 import time
@@ -20,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
-from dsh_cu_bridge import atspi, eis, flatpak, keys, kwin, leases, rpc, session, shot, wait, wake  # noqa: E402
+from dsh_cu_bridge import atspi, eis, flatpak, idle, keys, kwin, leases, rpc, session, shot, wait, wake  # noqa: E402
 
 
 def _window_matches(window: dict, **filters: str) -> bool:
@@ -1100,3 +1101,133 @@ class WakeTests(unittest.TestCase):
             finally:
                 bridge.OPS["status"] = original
             ensure.assert_not_called()
+
+
+class IdleScreenOffTests(unittest.TestCase):
+    """A remote desktop powers its display off while idle, by default."""
+
+    @staticmethod
+    def _which(name):
+        return f"/usr/bin/{name}"
+
+    @staticmethod
+    def _runner(calls, returncode=0):
+        def run(argv, **kwargs):
+            calls.append(list(argv))
+            return type("Completed", (), {"returncode": returncode})()
+
+        return run
+
+    def test_defaults_enable_screen_off_for_every_power_profile(self) -> None:
+        calls: list[list[str]] = []
+        outcome = idle.ensure_idle_screen_off(
+            env={"XDG_CURRENT_DESKTOP": "KDE"},
+            which=self._which,
+            runner=self._runner(calls),
+        )
+        self.assertEqual(outcome, "configured")
+        self.assertEqual(
+            calls[:-1],
+            [
+                [
+                    "kwriteconfig6", "--file", "powerdevilrc", "--group", profile, "--group", "Display",
+                    "--key", key, value,
+                ]
+                for profile in ("AC", "Battery", "LowBattery")
+                for key, value in (("TurnOffDisplayWhenIdle", "true"), ("TurnOffDisplayIdleTimeoutSec", "60"))
+            ],
+        )
+        self.assertEqual(
+            calls[-1],
+            [
+                "qdbus6", "org.kde.Solid.PowerManagement", "/org/kde/Solid/PowerManagement",
+                "reparseConfiguration",
+            ],
+        )
+
+    def test_busctl_reloads_powerdevil_when_qdbus6_is_missing(self) -> None:
+        calls: list[list[str]] = []
+
+        def which(name):
+            if name == "kwriteconfig6":
+                return "/usr/bin/kwriteconfig6"
+            return "/usr/bin/busctl" if name == "busctl" else None
+
+        outcome = idle.ensure_idle_screen_off(
+            env={"XDG_CURRENT_DESKTOP": "KDE"},
+            which=which,
+            runner=self._runner(calls),
+        )
+        self.assertEqual(outcome, "configured")
+        self.assertEqual(
+            calls[-1],
+            [
+                "busctl", "--user", "call", "org.kde.Solid.PowerManagement",
+                "/org/kde/Solid/PowerManagement", "org.kde.Solid.PowerManagement",
+                "reparseConfiguration",
+            ],
+        )
+
+    def test_configured_timeout_is_used(self) -> None:
+        calls: list[list[str]] = []
+        outcome = idle.ensure_idle_screen_off(
+            env={"XDG_CURRENT_DESKTOP": "KDE", "DSH_CU_SCREEN_OFF_SEC": "120"},
+            which=self._which,
+            runner=self._runner(calls),
+        )
+        self.assertEqual(outcome, "configured")
+        self.assertIn(
+            [
+                "kwriteconfig6", "--file", "powerdevilrc", "--group", "AC", "--group", "Display",
+                "--key", "TurnOffDisplayIdleTimeoutSec", "120",
+            ],
+            calls,
+        )
+
+    def test_an_invalid_timeout_falls_back_to_the_default(self) -> None:
+        self.assertEqual(idle.timeout_seconds({"DSH_CU_SCREEN_OFF_SEC": "soon"}), 60)
+        self.assertEqual(idle.timeout_seconds({"DSH_CU_SCREEN_OFF_SEC": "-5"}), 60)
+        self.assertEqual(idle.timeout_seconds({"DSH_CU_SCREEN_OFF_SEC": "0"}), 60)
+
+    def test_disabled_environment_leaves_the_desktop_alone(self) -> None:
+        calls: list[list[str]] = []
+        outcome = idle.ensure_idle_screen_off(
+            env={"XDG_CURRENT_DESKTOP": "KDE", "DSH_CU_SCREEN_OFF": "off"},
+            which=self._which,
+            runner=self._runner(calls),
+        )
+        self.assertEqual(outcome, "disabled")
+        self.assertEqual(calls, [])
+
+    def test_a_missing_kwriteconfig6_reports_unavailable(self) -> None:
+        calls: list[list[str]] = []
+        outcome = idle.ensure_idle_screen_off(
+            env={"XDG_CURRENT_DESKTOP": "KDE"},
+            which=lambda name: None,
+            runner=self._runner(calls),
+        )
+        self.assertEqual(outcome, "unavailable")
+        self.assertEqual(calls, [])
+
+    def test_a_failure_is_reported_not_raised(self) -> None:
+        def raising(argv, **kwargs):
+            raise OSError("session bus is gone")
+
+        self.assertEqual(
+            idle.ensure_idle_screen_off(
+                env={"XDG_CURRENT_DESKTOP": "KDE"},
+                which=self._which,
+                runner=raising,
+            ),
+            "failed",
+        )
+
+    def test_the_serve_loop_sets_screen_off_before_reading_requests(self) -> None:
+        from unittest import mock
+
+        from dsh_cu_bridge import __main__ as bridge
+
+        with mock.patch.object(idle, "ensure_idle_screen_off", return_value="configured") as ensure, \
+                mock.patch.object(bridge.sys, "stdin", io.StringIO("")):
+            bridge._serve_requests(io.StringIO())
+        ensure.assert_called_once_with()
