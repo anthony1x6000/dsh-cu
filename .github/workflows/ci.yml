@@ -36,7 +36,7 @@ jobs:
           path: lib/
       # Without the harness validator selfcheck falls back to structural checks only.
       - name: install the harness schema validator
-        run: npm install --no-save --prefix "$RUNNER_TEMP/dsh" @deepseek-ai/dsh-tools@next
+        run: npm install --no-save --prefix "$RUNNER_TEMP/dsh" @deepseek-ai/dsh-tools@0.3.0-rc.2
       - name: selfcheck against the harness validator
         env:
           DSH_CU_TOOLS_ENTRY: ${{ runner.temp }}/dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js
