@@ -297,6 +297,14 @@ method through `qdbus6`, falling back to `busctl --user`; if neither tool or the
 session bus is available the operation still runs, it just may capture a black
 screen.
 
+The bridge also enables KDE's screen-off action when it starts serving, so a
+remote computer turns its display off while idle instead of leaving it lit
+between operations. `DSH_CU_SCREEN_OFF=off` leaves the desktop's power settings
+alone, and `DSH_CU_SCREEN_OFF_SEC` sets the idle timeout (default 60 seconds).
+This applies to the AC, Battery and LowBattery PowerDevil profiles; outside a
+KDE session, or without `kwriteconfig6` or a running PowerDevil, it has no
+effect.
+
 `bridgePath` and `bridgeCommand` are alternatives. `bridgePath` runs the bundled
 launcher (or a moved copy of it); `bridgeCommand` spawns any argv that speaks the
 same newline-delimited JSON protocol on stdin/stdout. The two cannot both be
@@ -314,6 +322,9 @@ mutating ones (`window`, `mouse`, `keyboard`, `a11y_invoke`, `launch`,
 somewhere else. The command replaces `bin/dsh-cu-bridge --serve`; it must keep
 the bridge process (or its transport) resident for the session and carry the
 JSON frames on stdout with diagnostics on stderr.
+
+The bridge enables the desktop's idle screen-off by default (see
+Configuration), so the remote display goes dark while nobody is using it.
 
 ### tailcat
 
@@ -392,11 +403,13 @@ session for the same environment reasons as above.
   `sessionLocked`. Input lands on the lock screen and screenshots show it; unlock
   before driving applications.
 * **Display off.** An idle session can blank the output, and captures come back a
-  uniform colour. The bridge asks PowerDevil to wake the display before any
-  operation that needs it; synthetic input also wakes it. If the desktop is
-  still black, check that `DSH_CU_WAKE` is not `off`, that the bridge runs in
-  the graphical session with `DBUS_SESSION_BUS_ADDRESS`, and that `qdbus6` or
-  `busctl` exists on the desktop.
+  uniform colour. The bridge enables KDE's idle screen-off when it starts
+  serving and asks PowerDevil to wake the display before any operation that
+  needs it; synthetic input also wakes it. To keep a display on while idle, set
+  `DSH_CU_SCREEN_OFF=off`. If the desktop is still black, check that
+  `DSH_CU_WAKE` is not `off`, that the bridge runs in the graphical session
+  with `DBUS_SESSION_BUS_ADDRESS`, and that `qdbus6` or `busctl` exists on the
+  desktop.
 * **Sandboxed callers.** The plugin belongs in the DSH server process, which is
   not sandboxed. If the bridge is instead driven from a sandboxed shell (the DSH
   bash tool bind-mounts the filesystem read-only), three things break and are
