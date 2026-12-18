@@ -202,6 +202,13 @@ export declare function remoteDesktopInfo(config: ResolvedConfig, localHost: str
  */
 export declare function remoteDesktopSuffix(desktop: RemoteDesktop | undefined): string;
 /**
+ * The kebab-case suffix appended to the remote skill name. Tool names may use
+ * underscores, but the skill registry requires lowercase kebab-case.
+ * @param desktop - remote desktop identity.
+ * @returns `-<kebab-name>`, or an empty string when the remote desktop has no name.
+ */
+export declare function remoteDesktopSkillSuffix(desktop: RemoteDesktop | undefined): string;
+/**
  * Short identity line carried by every remote tool description and result.
  * @param desktop - remote desktop identity.
  * @param prefix - tool-name prefix.
