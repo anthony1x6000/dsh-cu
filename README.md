@@ -343,8 +343,10 @@ in their local filename (`shot_remote_access.jpg`,
 `desktopName` is the generic remote label. Set `machineName` to the actual
 machine behind the bridge (for example `ally`); it is shown in every remote
 banner and in the `cu_status_<desktopName>` payload, while the tool suffix stays
-generic. Every remote tool description, tool result and the bundled skill starts
-with the desktop identity:
+generic. The bundled skill name is kebab-case (`plasma-computer-use-remote-access`
+for `desktopName: remote_access`), because the skill registry rejects underscores.
+Every remote tool description, tool result and the bundled skill starts with the
+desktop identity:
 
 ```
 Remote desktop "remote_access" (machine: ally) — NOT this machine; bash/file = agentvm. cu_*_remote_access drive that desktop only. Do not mix.
