@@ -534,12 +534,14 @@ await (labelledTeardown as () => Promise<void>)
     machineName: 'ally',
     enableSkill: true,
   })
+  const genericBannerStart = 'Remote desktop "remote_access" (machine: ally) — NOT this machine; '
   assert.ok(generic.registered.every((tool) => tool.name.endsWith('_remote_access')))
-  assert.ok(generic.registered.every((tool) => tool.description.startsWith(remoteAccessBanner)))
+  assert.ok(generic.registered.every((tool) => tool.description.startsWith(genericBannerStart)))
+  assert.ok(generic.registered.every((tool) => tool.description.includes('cu_*_remote_access')))
   const genericSkill = generic.skills.find((skill) => skill.name === 'plasma-computer-use-remote_access')
   assert.ok(genericSkill !== undefined)
-  assert.ok(genericSkill.description.startsWith(remoteAccessBanner))
-  assert.ok(genericSkill.content.startsWith(remoteAccessBanner))
+  assert.ok(genericSkill.description.startsWith(genericBannerStart))
+  assert.ok(genericSkill.content.startsWith(genericBannerStart))
   await (genericTeardown as () => Promise<void>)()
 }
 
