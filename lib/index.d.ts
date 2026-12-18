@@ -88,7 +88,10 @@ export interface Config {
     requestTimeoutMs?: number;
     /** Budget for launching an app and waiting for its window. Default 20000. */
     launchTimeoutMs?: number;
-    /** Prefix for every tool name. Default `cu_`. */
+    /**
+     * Prefix for every tool name. Default `cu_`. A remote desktop with a
+     * `desktopName` appends `_<desktopName>` to every tool name.
+     */
     toolPrefix?: string;
     /**
      * Register the input, launch, and clipboard tools. Default true. Set false to
@@ -98,8 +101,10 @@ export interface Config {
     /** Register the bundled skill that explains the observe/act/verify loop. Default true. */
     enableSkill?: boolean;
     /**
-     * Name shown for the remote desktop in tool descriptions, tool results and the
-     * idle check-in. Default `remote desktop`. Ignored for a local bridge.
+     * Name of the remote desktop. Appended to every remote tool name and every
+     * fetched screenshot filename (`cu_screenshot_ally`, `shot_ally.jpg`) and
+     * shown in tool descriptions, results and the idle check-in. Must match
+     * `[A-Za-z0-9_-]+`. Ignored for a local bridge.
      */
     desktopName?: string;
     /**
@@ -182,11 +187,28 @@ export interface RemoteDesktop {
  */
 export declare function remoteDesktopInfo(config: ResolvedConfig, localHost: string): RemoteDesktop | undefined;
 /**
+ * The suffix appended to remote tool names and fetched screenshot filenames.
+ * @param desktop - remote desktop identity.
+ * @returns `_<name>`, or an empty string when the remote desktop has no name.
+ */
+export declare function remoteDesktopSuffix(desktop: RemoteDesktop | undefined): string;
+/**
  * Short identity line carried by every remote tool description and result.
  * @param desktop - remote desktop identity.
+ * @param prefix - tool-name prefix.
  * @returns the banner text.
  */
-export declare function remoteDesktopBanner(desktop: RemoteDesktop): string;
+export declare function remoteDesktopBanner(desktop: RemoteDesktop, prefix?: string): string;
+/**
+ * Rewrite the literal `cu_*` tool names in model-facing text to the names this
+ * deployment actually registers, so a remote desktop with a suffix never tells
+ * an agent to call a bare `cu_screenshot` that does not exist.
+ * @param text - description, skill body, or parameter description.
+ * @param desktop - remote desktop identity.
+ * @param prefix - tool-name prefix.
+ * @returns text with every known tool name replaced.
+ */
+export declare function rewriteToolNames(text: string, desktop: RemoteDesktop | undefined, prefix: string): string;
 /** A session that receives the remote-desktop idle check-in. */
 export interface ReminderTarget {
     id: string;
@@ -222,6 +244,7 @@ export interface RemoteUseReminderOptions {
     deliver: (target: ReminderTarget, message: string) => Promise<void> | void;
     timers?: ReminderTimers;
     desktopLabel?: string;
+    toolsLabel?: string;
     onError?: (error: unknown) => void;
 }
 /**
@@ -233,6 +256,7 @@ export declare class RemoteUseReminder {
     private readonly deliver;
     private readonly timers;
     private readonly desktopLabel;
+    private readonly toolsLabel;
     private readonly onError;
     private readonly pending;
     private disposed;

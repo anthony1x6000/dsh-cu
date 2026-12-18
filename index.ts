@@ -108,7 +108,10 @@ export interface Config {
   requestTimeoutMs?: number
   /** Budget for launching an app and waiting for its window. Default 20000. */
   launchTimeoutMs?: number
-  /** Prefix for every tool name. Default `cu_`. */
+  /**
+   * Prefix for every tool name. Default `cu_`. A remote desktop with a
+   * `desktopName` appends `_<desktopName>` to every tool name.
+   */
   toolPrefix?: string
   /**
    * Register the input, launch, and clipboard tools. Default true. Set false to
@@ -118,8 +121,10 @@ export interface Config {
   /** Register the bundled skill that explains the observe/act/verify loop. Default true. */
   enableSkill?: boolean
   /**
-   * Name shown for the remote desktop in tool descriptions, tool results and the
-   * idle check-in. Default `remote desktop`. Ignored for a local bridge.
+   * Name of the remote desktop. Appended to every remote tool name and every
+   * fetched screenshot filename (`cu_screenshot_ally`, `shot_ally.jpg`) and
+   * shown in tool descriptions, results and the idle check-in. Must match
+   * `[A-Za-z0-9_-]+`. Ignored for a local bridge.
    */
   desktopName?: string
   /**
@@ -255,6 +260,10 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
   if (!/^[A-Za-z][A-Za-z0-9_-]*$/u.test(prefix)) {
     throw new Error(`dsh-cu: toolPrefix must match [A-Za-z][A-Za-z0-9_-]*, got ${JSON.stringify(prefix)}`)
   }
+  const desktopName = optionalString(config.desktopName, 'desktopName')
+  if (desktopName !== undefined && !/^[A-Za-z0-9_-]+$/u.test(desktopName)) {
+    throw new Error(`dsh-cu: desktopName must match [A-Za-z0-9_-]+, got ${JSON.stringify(desktopName)}`)
+  }
   const bridgePath = optionalString(config.bridgePath, 'bridgePath')
   const bridgeCommand = optionalCommand(config.bridgeCommand, 'bridgeCommand')
   if (bridgePath !== undefined && bridgeCommand !== undefined) {
@@ -273,7 +282,7 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
     toolPrefix: prefix,
     enableInput: config.enableInput !== false,
     enableSkill: config.enableSkill !== false,
-    desktopName: optionalString(config.desktopName, 'desktopName'),
+    desktopName,
     stillUsingMinutes: nonNegativeNumber(config.stillUsingMinutes, DEFAULT_STILL_USING_MINUTES, 'stillUsingMinutes'),
     env,
   }
@@ -299,13 +308,41 @@ export function remoteDesktopInfo(config: ResolvedConfig, localHost: string): Re
 }
 
 /**
+ * The suffix appended to remote tool names and fetched screenshot filenames.
+ * @param desktop - remote desktop identity.
+ * @returns `_<name>`, or an empty string when the remote desktop has no name.
+ */
+export function remoteDesktopSuffix(desktop: RemoteDesktop | undefined): string {
+  return desktop?.name === undefined ? '' : `_${desktop.name}`
+}
+
+/**
  * Short identity line carried by every remote tool description and result.
  * @param desktop - remote desktop identity.
+ * @param prefix - tool-name prefix.
  * @returns the banner text.
  */
-export function remoteDesktopBanner(desktop: RemoteDesktop): string {
+export function remoteDesktopBanner(desktop: RemoteDesktop, prefix: string = DEFAULT_TOOL_PREFIX): string {
   const who = desktop.name === undefined ? 'Remote desktop' : `Remote desktop "${desktop.name}"`
-  return `${who} (DSH host: ${desktop.host}). cu_* = remote; bash/file = ${desktop.host}. Do not mix.`
+  const tools = desktop.name === undefined ? `${prefix}*` : `${prefix}*_${desktop.name}`
+  return `${who} — NOT this machine; bash/file = ${desktop.host}. ${tools} drive that desktop only. Do not mix.`
+}
+
+/**
+ * Rewrite the literal `cu_*` tool names in model-facing text to the names this
+ * deployment actually registers, so a remote desktop with a suffix never tells
+ * an agent to call a bare `cu_screenshot` that does not exist.
+ * @param text - description, skill body, or parameter description.
+ * @param desktop - remote desktop identity.
+ * @param prefix - tool-name prefix.
+ * @returns text with every known tool name replaced.
+ */
+export function rewriteToolNames(text: string, desktop: RemoteDesktop | undefined, prefix: string): string {
+  if (desktop === undefined) return text
+  const suffix = remoteDesktopSuffix(desktop)
+  const names = new Map(TOOL_SPECS.map((spec) => [`cu_${spec.suffix}`, `${prefix}${spec.suffix}${suffix}`]))
+  const star = `${prefix}*${suffix}`
+  return text.replace(/\bcu_(?:\*|[a-z_]+)(?![A-Za-z0-9_])/gu, (match) => match === 'cu_*' ? star : (names.get(match) ?? match))
 }
 
 /** The desktop label used inside the idle check-in message. */
@@ -397,12 +434,12 @@ export async function deliverReminder(
   await controller.prompt({ requestId: randomUUID(), sessionId: target.id, mode: 'queue', content })
 }
 
-function stillUsingMessage(delayMs: number, label: string): string {
+function stillUsingMessage(delayMs: number, label: string, tools = 'cu_*'): string {
   const minutes = delayMs / 60_000
   const shown = Number.isInteger(minutes) ? String(minutes) : String(Number(minutes.toFixed(2)))
   const unit = minutes === 1 ? 'minute' : 'minutes'
   return `Remote desktop check-in: you used ${label} ${shown} ${unit} ago. Still using ${label}? `
-    + 'If not, stop; let display sleep. If yes, continue. Reply text. Do not call cu_* just to answer.'
+    + `If not, stop; let display sleep. If yes, continue. Reply text. Do not call ${tools} just to answer.`
 }
 
 /** Options for a remote-desktop idle check-in. */
@@ -411,6 +448,7 @@ export interface RemoteUseReminderOptions {
   deliver: (target: ReminderTarget, message: string) => Promise<void> | void
   timers?: ReminderTimers
   desktopLabel?: string
+  toolsLabel?: string
   onError?: (error: unknown) => void
 }
 
@@ -423,6 +461,7 @@ export class RemoteUseReminder {
   private readonly deliver: RemoteUseReminderOptions['deliver']
   private readonly timers: ReminderTimers
   private readonly desktopLabel: string
+  private readonly toolsLabel: string
   private readonly onError: ((error: unknown) => void) | undefined
   private readonly pending = new Map<string, { handle: unknown; token: object }>()
   private disposed = false
@@ -435,6 +474,7 @@ export class RemoteUseReminder {
     this.deliver = options.deliver
     this.timers = options.timers ?? DEFAULT_REMINDER_TIMERS
     this.desktopLabel = options.desktopLabel ?? 'the remote desktop'
+    this.toolsLabel = options.toolsLabel ?? 'cu_*'
     this.onError = options.onError
   }
 
@@ -450,7 +490,7 @@ export class RemoteUseReminder {
       this.pending.delete(target.id)
       if (this.disposed) return
       try {
-        const result = this.deliver(target, stillUsingMessage(this.delayMs, this.desktopLabel))
+        const result = this.deliver(target, stillUsingMessage(this.delayMs, this.desktopLabel, this.toolsLabel))
         if (result !== undefined) {
           void Promise.resolve(result).catch((error) => this.onError?.(error))
         }
@@ -484,9 +524,13 @@ export function createRemoteUseReminder(
   desktop = remoteDesktopInfo(config, hostname()),
 ): RemoteUseReminder | undefined {
   if (desktop === undefined || config.stillUsingMinutes === 0) return undefined
+  const tools = desktop.name === undefined
+    ? `${config.toolPrefix}*`
+    : `${config.toolPrefix}*_${desktop.name}`
   return new RemoteUseReminder({
     delayMs: config.stillUsingMinutes * 60_000,
     desktopLabel: remoteDesktopLabel(desktop),
+    toolsLabel: tools,
     deliver: (target, message) => deliverReminder(ctx, target, message),
     onError: (error) => {
       ctx.logger?.warn?.(
@@ -1405,10 +1449,11 @@ const SCREENSHOT_MEDIA_EXTENSIONS: Record<string, string> = {
 }
 
 /** A safe local filename for one frame fetched from the other side of the bridge. */
-function fetchedScreenshotName(sourcePath: unknown, mediaType: unknown): string {
+function fetchedScreenshotName(sourcePath: unknown, mediaType: unknown, suffix = ''): string {
   const remote = typeof sourcePath === 'string' ? basename(sourcePath) : ''
   let stem = remote.replace(/\.[^.]*$/u, '').replace(/[^\w.-]+/gu, '_')
   if (stem.length === 0 || stem === '.' || stem === '..') stem = 'dsh-cu-screenshot'
+  if (suffix.length > 0 && !stem.endsWith(suffix)) stem = `${stem}${suffix}`
   const preferred = typeof mediaType === 'string' ? SCREENSHOT_MEDIA_EXTENSIONS[mediaType] : undefined
   const fallback = typeof sourcePath === 'string' ? extname(sourcePath).toLowerCase() : ''
   return `${stem}${preferred ?? (fallback.length > 0 ? fallback : '.jpg')}`
@@ -1425,7 +1470,7 @@ function fetchedScreenshotName(sourcePath: unknown, mediaType: unknown): string 
  * @param directory - local directory for fetched frames.
  * @returns the same result with a local `path` and the desktop path retained.
  */
-function writeFetchedScreenshot(value: unknown, directory: string): unknown {
+function writeFetchedScreenshot(value: unknown, directory: string, suffix = ''): unknown {
   if (!isRecord(value) || typeof value.inlineData !== 'string') {
     throw new BridgeError(
       'the remote bridge returned a screenshot without image bytes; run a matching dsh-cu bridge on the '
@@ -1435,7 +1480,7 @@ function writeFetchedScreenshot(value: unknown, directory: string): unknown {
   }
   const remotePath = typeof value.path === 'string' ? value.path : undefined
   const data = Buffer.from(value.inlineData, 'base64')
-  const name = fetchedScreenshotName(remotePath, value.mediaType)
+  const name = fetchedScreenshotName(remotePath, value.mediaType, suffix)
   let destination = join(directory, name)
   try {
     mkdirSync(directory, { recursive: true })
@@ -1480,8 +1525,8 @@ function requestScreenshotBytes(spec: ToolSpec, payload: Record<string, unknown>
 }
 
 /** Localize every successful screenshot frame in a screenshot or batch value. */
-function transferScreenshotResults(spec: ToolSpec, value: unknown, directory: string): unknown {
-  if (spec.suffix === 'screenshot') return writeFetchedScreenshot(value, directory)
+function transferScreenshotResults(spec: ToolSpec, value: unknown, directory: string, suffix = ''): unknown {
+  if (spec.suffix === 'screenshot') return writeFetchedScreenshot(value, directory, suffix)
   if (spec.suffix !== 'batch' || !isRecord(value) || !Array.isArray(value.results)) return value
   return {
     ...value,
@@ -1489,7 +1534,53 @@ function transferScreenshotResults(spec: ToolSpec, value: unknown, directory: st
       if (!isRecord(entry) || entry.op !== 'screenshot' || entry.ok !== true || !isRecord(entry.result)) {
         return entry
       }
-      return { ...entry, result: writeFetchedScreenshot(entry.result, directory) }
+      return { ...entry, result: writeFetchedScreenshot(entry.result, directory, suffix) }
+    }),
+  }
+}
+
+/**
+ * Rewrite tool names in every parameter description, leaving the shape alone.
+ * @param parameters - the spec's JSON Schema.
+ * @param localize - text rewriter.
+ * @returns a schema with rewritten descriptions.
+ */
+function localizeParameters(parameters: Record<string, unknown>, localize: (text: string) => string): Record<string, unknown> {
+  if (!isRecord(parameters) || !isRecord(parameters.properties)) return parameters
+  const properties: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(parameters.properties)) {
+    properties[key] = isRecord(value) && typeof value.description === 'string'
+      ? { ...value, description: localize(value.description) }
+      : value
+  }
+  return { ...parameters, properties }
+}
+
+/**
+ * Append the remote-desktop suffix to an explicit screenshot destination on the
+ * desktop, so a saved desktop copy and its fetched local copy match.
+ * @param spec - the tool specification.
+ * @param payload - payload about to reach the bridge.
+ * @param suffix - `_<desktopName>`, or empty.
+ * @returns the payload with a suffixed `saveTo`.
+ */
+function suffixRemoteSaveTo(spec: ToolSpec, payload: Record<string, unknown>, suffix: string): Record<string, unknown> {
+  if (suffix.length === 0) return payload
+  const suffixPath = (value: unknown): unknown => {
+    if (typeof value !== 'string' || value.length === 0) return value
+    // A directory destination is left alone; only a file path gets the suffix.
+    if (value.endsWith('/') || extname(value).length === 0) return value
+    const ext = extname(value)
+    const stem = value.slice(0, -ext.length)
+    return stem.endsWith(suffix) ? value : `${stem}${suffix}${ext}`
+  }
+  if (spec.suffix === 'screenshot') return { ...payload, saveTo: suffixPath(payload.saveTo) }
+  if (spec.suffix !== 'batch' || !Array.isArray(payload.steps)) return payload
+  return {
+    ...payload,
+    steps: payload.steps.map((step) => {
+      if (!isRecord(step) || step.op !== 'screenshot' || !isRecord(step.args)) return step
+      return { ...step, args: { ...step.args, saveTo: suffixPath(step.args.saveTo) } }
     }),
   }
 }
@@ -1513,11 +1604,17 @@ export function buildDefinition(
   hooks?: { onUse?: (agent: unknown) => void, remoteDesktop?: RemoteDesktop },
 ): unknown {
   const timeoutMs = spec.suffix === 'launch' ? launchTimeoutMs : spec.timeoutMs
-  const banner = hooks?.remoteDesktop === undefined ? undefined : remoteDesktopBanner(hooks.remoteDesktop)
+  const remoteDesktop = hooks?.remoteDesktop
+  const suffix = remoteDesktopSuffix(remoteDesktop)
+  const banner = remoteDesktop === undefined
+    ? undefined
+    : remoteDesktopBanner(remoteDesktop, prefix)
+  const localize = (text: string): string => rewriteToolNames(text, remoteDesktop, prefix)
+  const described = localize(spec.description)
   return {
-    name: `${prefix}${spec.suffix}`,
-    description: banner === undefined ? spec.description : `${banner}\n\n${spec.description}`,
-    parameters: spec.parameters,
+    name: `${prefix}${spec.suffix}${suffix}`,
+    description: banner === undefined ? described : `${banner}\n\n${described}`,
+    parameters: localizeParameters(spec.parameters, localize),
     output: {
       schema: {},
       render: (_args: unknown, value: unknown) => {
@@ -1531,9 +1628,9 @@ export function buildDefinition(
       hooks?.onUse?.(exec.agent)
       const base = spec.toPayload === undefined ? defined(args) : spec.toPayload(defined(args))
       if (transfer?.fetch === true) {
-        const payload = requestScreenshotBytes(spec, base)
+        const payload = requestScreenshotBytes(spec, suffixRemoteSaveTo(spec, base, suffix))
         const value = await client.request(spec.op, payload, { signal: exec.signal, timeoutMs })
-        return transferScreenshotResults(spec, value, transfer.directory)
+        return transferScreenshotResults(spec, value, transfer.directory, suffix)
       }
       return await client.request(spec.op, base, { signal: exec.signal, timeoutMs })
     },
@@ -1561,10 +1658,10 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<()
   const resolved = resolveConfig(config)
   const launcher = launcherPath(resolved)
   const client = new BridgeClient(resolved, launcher)
+  const remoteDesktop = remoteDesktopInfo(resolved, hostname())
   const transfer = resolved.bridgeCommand === undefined
     ? undefined
     : { fetch: true, directory: transferredScreenshotDir(resolved) }
-  const remoteDesktop = remoteDesktopInfo(resolved, hostname())
   const reminder = createRemoteUseReminder(ctx, resolved, remoteDesktop)
   const disposers: Array<() => void> = []
 
@@ -1592,11 +1689,12 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<()
   }
   const skipped = TOOL_SPECS.filter((spec) => broken.has(spec.suffix)).map((spec) => spec.suffix)
 
-  const skill = resolved.enableSkill ? skillRegistration(ctx, remoteDesktop) : undefined
+  const skill = resolved.enableSkill ? skillRegistration(ctx, remoteDesktop, resolved.toolPrefix) : undefined
   if (skill !== undefined) disposers.push(skill)
 
+  const nameSuffix = remoteDesktopSuffix(remoteDesktop)
   const startup = `dsh-cu: registered ${String(disposers.length)} computer-use entries `
-    + `(prefix "${resolved.toolPrefix}", bridge ${launcher}, schemas ${schemaFingerprint()})`
+    + `(prefix "${resolved.toolPrefix}", tool suffix "${nameSuffix}", bridge ${launcher}, schemas ${schemaFingerprint()})`
     + (skipped.length > 0 ? `; skipped ${skipped.join(', ')} for invalid schemas` : '')
   ctx.logger?.info(startup)
   // Also on stderr: a host that wires no log sink to `ctx.logger` would
@@ -1668,25 +1766,27 @@ Input + screenshots normal: KWin composites; compositor injection reaches sandbo
  * @param remoteDesktop - remote desktop identity; omitted for a local bridge.
  * @returns a disposer, or undefined when skills are unavailable.
  */
-function skillRegistration(ctx: PluginContext, remoteDesktop?: RemoteDesktop): (() => void) | undefined {
+function skillRegistration(ctx: PluginContext, remoteDesktop?: RemoteDesktop, prefix = DEFAULT_TOOL_PREFIX): (() => void) | undefined {
   const skills = ctx.get?.('skills') as { register?: (skill: unknown) => () => void } | undefined
   if (skills?.register === undefined) return undefined
-  const banner = remoteDesktop === undefined ? undefined : remoteDesktopBanner(remoteDesktop)
+  const banner = remoteDesktop === undefined ? undefined : remoteDesktopBanner(remoteDesktop, prefix)
   const host = remoteDesktop?.name === undefined ? 'the remote desktop' : `the remote desktop "${remoteDesktop.name}"`
-  const description = 'Drive a KDE Plasma 6 Wayland desktop with the cu_ tools: find and activate windows, take verifiable '
+  const localize = (text: string): string => rewriteToolNames(text, remoteDesktop, prefix)
+  const description = localize('Drive a KDE Plasma 6 Wayland desktop with the cu_* tools: find and activate windows, take verifiable '
     + 'screenshots, inject pointer and keyboard input, use the AT-SPI accessibility tree, and launch or '
-    + 'inspect flatpak apps.'
+    + 'inspect flatpak apps.')
   const whenToUse = 'Use for any request to operate the Linux desktop: open or drive a GUI app, click or type into one, '
     + 'take a screenshot, inspect a window or its widgets, or work with a flatpak app.'
+  const skillSuffix = remoteDesktop?.name === undefined ? '' : `-${remoteDesktop.name}`
   return skills.register({
-    name: 'plasma-computer-use',
+    name: `plasma-computer-use${skillSuffix}`,
     description: banner === undefined ? description : `${banner}\n\n${description}`,
     whenToUse: banner === undefined ? whenToUse : `Use when operating ${host}, not the local DSH host. ${whenToUse}`,
     // The skill registry loads a runtime skill only when it carries an origin
     // bucket; omitting `source` registers fine and then fails on every load
     // with 'loaded skill "plasma-computer-use" source must be a string'.
     source: 'bundled',
-    content: banner === undefined ? SKILL_CONTENT : `${banner}\n\n${SKILL_CONTENT}`,
+    content: banner === undefined ? SKILL_CONTENT : `${banner}\n\n${localize(SKILL_CONTENT)}`,
     invocation: { modelInvocable: true, userInvocable: true },
   })
 }
