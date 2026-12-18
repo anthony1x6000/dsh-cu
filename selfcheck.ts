@@ -470,7 +470,7 @@ const labelledShot = labelled.registered.find((tool) => tool.name === 'cu_screen
 assert.ok(labelledShot !== undefined, 'the screenshot tool for a named remote desktop is cu_screenshot_ally')
 assert.match(labelledShot.description, /cu_mouse_ally/)
 assert.doesNotMatch(labelledShot.description, /\bcu_mouse\b/, 'a named remote tool must not point at an unsuffixed name')
-const labelledSkill = labelled.skills.find((skill) => skill.name === 'plasma-computer-use')
+const labelledSkill = labelled.skills.find((skill) => skill.name === 'plasma-computer-use-ally')
 assert.ok(labelledSkill !== undefined)
 assert.ok(labelledSkill.description.startsWith(bannerStart))
 assert.ok(labelledSkill.content.startsWith(bannerStart))

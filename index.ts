@@ -1777,8 +1777,9 @@ function skillRegistration(ctx: PluginContext, remoteDesktop?: RemoteDesktop, pr
     + 'inspect flatpak apps.')
   const whenToUse = 'Use for any request to operate the Linux desktop: open or drive a GUI app, click or type into one, '
     + 'take a screenshot, inspect a window or its widgets, or work with a flatpak app.'
+  const skillSuffix = remoteDesktop?.name === undefined ? '' : `-${remoteDesktop.name}`
   return skills.register({
-    name: 'plasma-computer-use',
+    name: `plasma-computer-use${skillSuffix}`,
     description: banner === undefined ? description : `${banner}\n\n${description}`,
     whenToUse: banner === undefined ? whenToUse : `Use when operating ${host}, not the local DSH host. ${whenToUse}`,
     // The skill registry loads a runtime skill only when it carries an origin
