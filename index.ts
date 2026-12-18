@@ -128,6 +128,12 @@ export interface Config {
    */
   desktopName?: string
   /**
+   * Actual machine behind the remote bridge, such as `ally`. Shown in the
+   * remote banner and status payload while `desktopName` stays generic.
+   * Must match `[A-Za-z0-9_-]+`. Ignored for a local bridge.
+   */
+  machineName?: string
+  /**
    * Minutes after the last remote computer-use call before the agent is asked
    * whether it still needs the remote desktop. Default 30; 0 disables. Only a
    * `bridgeCommand` (remote) deployment arms the timer.
@@ -165,6 +171,7 @@ export interface ResolvedConfig {
   enableInput: boolean
   enableSkill: boolean
   desktopName: string | undefined
+  machineName: string | undefined
   stillUsingMinutes: number
   env: Record<string, string>
 }
@@ -264,6 +271,10 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
   if (desktopName !== undefined && !/^[A-Za-z0-9_-]+$/u.test(desktopName)) {
     throw new Error(`dsh-cu: desktopName must match [A-Za-z0-9_-]+, got ${JSON.stringify(desktopName)}`)
   }
+  const machineName = optionalString(config.machineName, 'machineName')
+  if (machineName !== undefined && !/^[A-Za-z0-9_-]+$/u.test(machineName)) {
+    throw new Error(`dsh-cu: machineName must match [A-Za-z0-9_-]+, got ${JSON.stringify(machineName)}`)
+  }
   const bridgePath = optionalString(config.bridgePath, 'bridgePath')
   const bridgeCommand = optionalCommand(config.bridgeCommand, 'bridgeCommand')
   if (bridgePath !== undefined && bridgeCommand !== undefined) {
@@ -283,6 +294,7 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
     enableInput: config.enableInput !== false,
     enableSkill: config.enableSkill !== false,
     desktopName,
+    machineName,
     stillUsingMinutes: nonNegativeNumber(config.stillUsingMinutes, DEFAULT_STILL_USING_MINUTES, 'stillUsingMinutes'),
     env,
   }
@@ -292,8 +304,10 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
 export interface RemoteDesktop {
   /** Hostname of the DSH host; bash and file tools act there. */
   host: string
-  /** Configured remote desktop name, such as `ally`. */
+  /** Configured remote desktop name, such as `remote_access`. */
   name?: string
+  /** Actual machine behind the bridge, such as `ally`. */
+  machineName?: string
 }
 
 /**
@@ -304,7 +318,10 @@ export interface RemoteDesktop {
  */
 export function remoteDesktopInfo(config: ResolvedConfig, localHost: string): RemoteDesktop | undefined {
   if (config.bridgeCommand === undefined) return undefined
-  return config.desktopName === undefined ? { host: localHost } : { host: localHost, name: config.desktopName }
+  const desktop: RemoteDesktop = { host: localHost }
+  if (config.desktopName !== undefined) desktop.name = config.desktopName
+  if (config.machineName !== undefined) desktop.machineName = config.machineName
+  return desktop
 }
 
 /**
@@ -324,8 +341,9 @@ export function remoteDesktopSuffix(desktop: RemoteDesktop | undefined): string 
  */
 export function remoteDesktopBanner(desktop: RemoteDesktop, prefix: string = DEFAULT_TOOL_PREFIX): string {
   const who = desktop.name === undefined ? 'Remote desktop' : `Remote desktop "${desktop.name}"`
+  const machine = desktop.machineName === undefined ? '' : ` (machine: ${desktop.machineName})`
   const tools = desktop.name === undefined ? `${prefix}*` : `${prefix}*_${desktop.name}`
-  return `${who} — NOT this machine; bash/file = ${desktop.host}. ${tools} drive that desktop only. Do not mix.`
+  return `${who}${machine} — NOT this machine; bash/file = ${desktop.host}. ${tools} drive that desktop only. Do not mix.`
 }
 
 /**
@@ -347,7 +365,8 @@ export function rewriteToolNames(text: string, desktop: RemoteDesktop | undefine
 
 /** The desktop label used inside the idle check-in message. */
 function remoteDesktopLabel(desktop: RemoteDesktop): string {
-  return desktop.name === undefined ? 'the remote desktop' : `the remote desktop "${desktop.name}"`
+  const base = desktop.name === undefined ? 'the remote desktop' : `the remote desktop "${desktop.name}"`
+  return desktop.machineName === undefined ? base : `${base} (machine: ${desktop.machineName})`
 }
 
 /** A session that receives the remote-desktop idle check-in. */
@@ -1632,7 +1651,11 @@ export function buildDefinition(
         const value = await client.request(spec.op, payload, { signal: exec.signal, timeoutMs })
         return transferScreenshotResults(spec, value, transfer.directory, suffix)
       }
-      return await client.request(spec.op, base, { signal: exec.signal, timeoutMs })
+      const value = await client.request(spec.op, base, { signal: exec.signal, timeoutMs })
+      if (spec.suffix === 'status' && remoteDesktop?.machineName !== undefined && isRecord(value)) {
+        return { ...value, machineName: remoteDesktop.machineName }
+      }
+      return value
     },
   }
 }

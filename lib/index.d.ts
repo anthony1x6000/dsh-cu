@@ -108,6 +108,12 @@ export interface Config {
      */
     desktopName?: string;
     /**
+     * Actual machine behind the remote bridge, such as `ally`. Shown in the
+     * remote banner and status payload while `desktopName` stays generic.
+     * Must match `[A-Za-z0-9_-]+`. Ignored for a local bridge.
+     */
+    machineName?: string;
+    /**
      * Minutes after the last remote computer-use call before the agent is asked
      * whether it still needs the remote desktop. Default 30; 0 disables. Only a
      * `bridgeCommand` (remote) deployment arms the timer.
@@ -143,6 +149,7 @@ export interface ResolvedConfig {
     enableInput: boolean;
     enableSkill: boolean;
     desktopName: string | undefined;
+    machineName: string | undefined;
     stillUsingMinutes: number;
     env: Record<string, string>;
 }
@@ -176,8 +183,10 @@ export declare function resolveConfig(config?: Config): ResolvedConfig;
 export interface RemoteDesktop {
     /** Hostname of the DSH host; bash and file tools act there. */
     host: string;
-    /** Configured remote desktop name, such as `ally`. */
+    /** Configured remote desktop name, such as `remote_access`. */
     name?: string;
+    /** Actual machine behind the bridge, such as `ally`. */
+    machineName?: string;
 }
 /**
  * Resolve the remote desktop identity from a configuration.
