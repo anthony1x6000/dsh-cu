@@ -32,10 +32,10 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -65,6 +65,9 @@ export const DEFAULT_LAUNCH_TIMEOUT_MS = 20_000
 
 /** Default long-edge bound for screenshots; 0 keeps the capture at full size. */
 export const DEFAULT_SCREENSHOT_MAX_EDGE = 0
+
+/** Default minutes before a remote-desktop agent is asked whether it still needs the desktop. */
+export const DEFAULT_STILL_USING_MINUTES = 30
 
 /** How long a disposed bridge gets to exit on its own before it is killed (ms). */
 export const DISPOSE_GRACE_MS = 2_000
@@ -114,6 +117,17 @@ export interface Config {
   enableInput?: boolean
   /** Register the bundled skill that explains the observe/act/verify loop. Default true. */
   enableSkill?: boolean
+  /**
+   * Name shown for the remote desktop in tool descriptions, tool results and the
+   * idle check-in. Default `remote desktop`. Ignored for a local bridge.
+   */
+  desktopName?: string
+  /**
+   * Minutes after the last remote computer-use call before the agent is asked
+   * whether it still needs the remote desktop. Default 30; 0 disables. Only a
+   * `bridgeCommand` (remote) deployment arms the timer.
+   */
+  stillUsingMinutes?: number
   /** Extra environment variables for the bridge, merged last. */
   env?: Record<string, string>
 }
@@ -145,6 +159,8 @@ export interface ResolvedConfig {
   toolPrefix: string
   enableInput: boolean
   enableSkill: boolean
+  desktopName: string | undefined
+  stillUsingMinutes: number
   env: Record<string, string>
 }
 
@@ -188,6 +204,15 @@ function positiveInt(value: unknown, fallback: number, label: string): number {
   if (value === undefined) return fallback
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     throw new Error(`dsh-cu: ${label} must be a positive number, got ${String(value)}`)
+  }
+  return value
+}
+
+/** Read a non-negative number out of plugin config, or fall back. */
+function nonNegativeNumber(value: unknown, fallback: number, label: string): number {
+  if (value === undefined) return fallback
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new Error(`dsh-cu: ${label} must be a non-negative number, got ${String(value)}`)
   }
   return value
 }
@@ -248,8 +273,227 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
     toolPrefix: prefix,
     enableInput: config.enableInput !== false,
     enableSkill: config.enableSkill !== false,
+    desktopName: optionalString(config.desktopName, 'desktopName'),
+    stillUsingMinutes: nonNegativeNumber(config.stillUsingMinutes, DEFAULT_STILL_USING_MINUTES, 'stillUsingMinutes'),
     env,
   }
+}
+
+/** Identity of the desktop behind a remote bridge. */
+export interface RemoteDesktop {
+  /** Hostname of the DSH host; bash and file tools act there. */
+  host: string
+  /** Configured remote desktop name, such as `ally`. */
+  name?: string
+}
+
+/**
+ * Resolve the remote desktop identity from a configuration.
+ * @param config - resolved plugin configuration.
+ * @param localHost - hostname of the DSH host.
+ * @returns undefined for a local bridge.
+ */
+export function remoteDesktopInfo(config: ResolvedConfig, localHost: string): RemoteDesktop | undefined {
+  if (config.bridgeCommand === undefined) return undefined
+  return config.desktopName === undefined ? { host: localHost } : { host: localHost, name: config.desktopName }
+}
+
+/**
+ * Short identity line carried by every remote tool description and result.
+ * @param desktop - remote desktop identity.
+ * @returns the banner text.
+ */
+export function remoteDesktopBanner(desktop: RemoteDesktop): string {
+  const who = desktop.name === undefined ? 'Remote desktop' : `Remote desktop "${desktop.name}"`
+  return `${who} (DSH host: ${desktop.host}). cu_* = remote; bash/file = ${desktop.host}. Do not mix.`
+}
+
+/** The desktop label used inside the idle check-in message. */
+function remoteDesktopLabel(desktop: RemoteDesktop): string {
+  return desktop.name === undefined ? 'the remote desktop' : `the remote desktop "${desktop.name}"`
+}
+
+/** A session that receives the remote-desktop idle check-in. */
+export interface ReminderTarget {
+  id: string
+  header?: {
+    id?: string
+    origin?: string
+    delegationDepth?: number
+  }
+}
+
+/** Timer hooks, injectable so tests use a fake clock. */
+export interface ReminderTimers {
+  set(callback: () => void, ms: number): unknown
+  clear(handle: unknown): void
+}
+
+const DEFAULT_REMINDER_TIMERS: ReminderTimers = {
+  set(callback, ms) {
+    const handle = setTimeout(callback, ms)
+    handle.unref?.()
+    return handle
+  },
+  clear(handle) {
+    clearTimeout(handle as ReturnType<typeof setTimeout>)
+  },
+}
+
+/** True for a session that belongs to a subagent. */
+export function isSubagentHeader(header: ReminderTarget['header']): boolean {
+  return header?.origin === 'subagent' || (header?.delegationDepth ?? 0) > 0
+}
+
+/**
+ * Extract the session identity that made a tool call.
+ * @param agent - the harness Agent passed to tool execution.
+ * @returns the session id and the header fields that choose the delivery route.
+ */
+export function reminderTarget(agent: unknown): ReminderTarget | undefined {
+  if (!isRecord(agent)) return undefined
+  const session = isRecord(agent.session) ? agent.session : undefined
+  const header = session !== undefined && isRecord(session.header) ? session.header : undefined
+  const candidates = [header?.id, session?.id, agent.id]
+  const rawId = candidates.find((value): value is string => typeof value === 'string' && value.trim().length > 0)
+  if (rawId === undefined) return undefined
+  const id = rawId.trim()
+  if (header === undefined) return { id }
+  const targetHeader: NonNullable<ReminderTarget['header']> = {}
+  if (typeof header.id === 'string') targetHeader.id = header.id
+  if (typeof header.origin === 'string') targetHeader.origin = header.origin
+  if (typeof header.delegationDepth === 'number') targetHeader.delegationDepth = header.delegationDepth
+  return { id, header: targetHeader }
+}
+
+function pluginService(ctx: PluginContext, name: string): unknown {
+  try {
+    return ctx.get?.(name)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Queue a text prompt into the session that used the remote desktop.
+ * @param ctx - plugin context with `sessionController` or `subagents`.
+ * @param target - session identity.
+ * @param message - prompt text.
+ */
+export async function deliverReminder(
+  ctx: PluginContext,
+  target: ReminderTarget,
+  message: string,
+): Promise<void> {
+  const content = [{ type: 'text', text: message }]
+  if (isSubagentHeader(target.header)) {
+    const runtime = pluginService(ctx, 'subagents') as { prompt?: (request: unknown) => unknown } | undefined
+    if (runtime?.prompt === undefined) throw new Error('the subagent runtime is not mounted')
+    await runtime.prompt({ requestId: randomUUID(), childSessionId: target.id, delivery: 'queue', content })
+    return
+  }
+  const controller = pluginService(ctx, 'sessionController') as { prompt?: (request: unknown) => unknown } | undefined
+  if (controller?.prompt === undefined) throw new Error('the session controller is not mounted')
+  await controller.prompt({ requestId: randomUUID(), sessionId: target.id, mode: 'queue', content })
+}
+
+function stillUsingMessage(delayMs: number, label: string): string {
+  const minutes = delayMs / 60_000
+  const shown = Number.isInteger(minutes) ? String(minutes) : String(Number(minutes.toFixed(2)))
+  const unit = minutes === 1 ? 'minute' : 'minutes'
+  return `Remote desktop check-in: you used ${label} ${shown} ${unit} ago. Still using ${label}? `
+    + 'If not, stop; let display sleep. If yes, continue. Reply text. Do not call cu_* just to answer.'
+}
+
+/** Options for a remote-desktop idle check-in. */
+export interface RemoteUseReminderOptions {
+  delayMs: number
+  deliver: (target: ReminderTarget, message: string) => Promise<void> | void
+  timers?: ReminderTimers
+  desktopLabel?: string
+  onError?: (error: unknown) => void
+}
+
+/**
+ * Per-agent one-shot timer armed by remote computer use. A fresh use resets
+ * the timer; expiry asks that same agent whether it still needs the desktop.
+ */
+export class RemoteUseReminder {
+  private readonly delayMs: number
+  private readonly deliver: RemoteUseReminderOptions['deliver']
+  private readonly timers: ReminderTimers
+  private readonly desktopLabel: string
+  private readonly onError: ((error: unknown) => void) | undefined
+  private readonly pending = new Map<string, { handle: unknown; token: object }>()
+  private disposed = false
+
+  constructor(options: RemoteUseReminderOptions) {
+    if (!Number.isFinite(options.delayMs) || options.delayMs <= 0) {
+      throw new Error('dsh-cu: remote check-in delay must be positive')
+    }
+    this.delayMs = options.delayMs
+    this.deliver = options.deliver
+    this.timers = options.timers ?? DEFAULT_REMINDER_TIMERS
+    this.desktopLabel = options.desktopLabel ?? 'the remote desktop'
+    this.onError = options.onError
+  }
+
+  /** Arm, or re-arm, this agent's check-in. */
+  arm(target: ReminderTarget | undefined): void {
+    if (this.disposed || target === undefined) return
+    const previous = this.pending.get(target.id)
+    if (previous !== undefined) this.timers.clear(previous.handle)
+    const token = {}
+    const handle = this.timers.set(() => {
+      const current = this.pending.get(target.id)
+      if (current === undefined || current.token !== token) return
+      this.pending.delete(target.id)
+      if (this.disposed) return
+      try {
+        const result = this.deliver(target, stillUsingMessage(this.delayMs, this.desktopLabel))
+        if (result !== undefined) {
+          void Promise.resolve(result).catch((error) => this.onError?.(error))
+        }
+      } catch (error) {
+        this.onError?.(error)
+      }
+    }, this.delayMs)
+    this.pending.set(target.id, { handle, token })
+  }
+
+  /** Cancel every pending check-in. */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    for (const entry of this.pending.values()) this.timers.clear(entry.handle)
+    this.pending.clear()
+  }
+}
+
+/**
+ * Build the check-in for a remote bridge. Local bridges and `0` minutes never
+ * get one.
+ * @param ctx - plugin context for prompt delivery.
+ * @param config - resolved configuration.
+ * @param desktop - derived remote identity; computed when omitted.
+ * @returns the reminder, or undefined when it does not apply.
+ */
+export function createRemoteUseReminder(
+  ctx: PluginContext,
+  config: ResolvedConfig,
+  desktop = remoteDesktopInfo(config, hostname()),
+): RemoteUseReminder | undefined {
+  if (desktop === undefined || config.stillUsingMinutes === 0) return undefined
+  return new RemoteUseReminder({
+    delayMs: config.stillUsingMinutes * 60_000,
+    desktopLabel: remoteDesktopLabel(desktop),
+    deliver: (target, message) => deliverReminder(ctx, target, message),
+    onError: (error) => {
+      ctx.logger?.warn?.(
+        `dsh-cu: remote-desktop check-in failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    },
+  })
 }
 
 /**
@@ -1257,6 +1501,7 @@ function transferScreenshotResults(spec: ToolSpec, value: unknown, directory: st
  * @param prefix - tool-name prefix.
  * @param launchTimeoutMs - budget for the launching tool.
  * @param transfer - remote screenshot transfer settings; omitted for a local bridge.
+ * @param hooks - remote identity and per-call callback.
  * @returns the definition to register.
  */
 export function buildDefinition(
@@ -1265,24 +1510,25 @@ export function buildDefinition(
   prefix: string,
   launchTimeoutMs: number,
   transfer?: ScreenshotTransfer,
+  hooks?: { onUse?: (agent: unknown) => void, remoteDesktop?: RemoteDesktop },
 ): unknown {
   const timeoutMs = spec.suffix === 'launch' ? launchTimeoutMs : spec.timeoutMs
+  const banner = hooks?.remoteDesktop === undefined ? undefined : remoteDesktopBanner(hooks.remoteDesktop)
   return {
     name: `${prefix}${spec.suffix}`,
-    description: spec.description,
+    description: banner === undefined ? spec.description : `${banner}\n\n${spec.description}`,
     parameters: spec.parameters,
     output: {
       schema: {},
-      render: (_args: unknown, value: unknown) => [
-        {
-          type: 'text',
-          text: spec.suffix === 'screenshot' ? renderScreenshot(value) : renderResult(value),
-        },
-      ],
+      render: (_args: unknown, value: unknown) => {
+        const body = spec.suffix === 'screenshot' ? renderScreenshot(value) : renderResult(value)
+        return [{ type: 'text', text: banner === undefined ? body : `${banner}\n\n${body}` }]
+      },
     },
     ...timeoutMs === undefined ? {} : { timeoutMs },
     isConcurrencySafe: () => spec.concurrencySafe,
-    async execute(args: Record<string, unknown>, exec: { signal: AbortSignal }): Promise<unknown> {
+    async execute(args: Record<string, unknown>, exec: { signal: AbortSignal, agent?: unknown }): Promise<unknown> {
+      hooks?.onUse?.(exec.agent)
       const base = spec.toPayload === undefined ? defined(args) : spec.toPayload(defined(args))
       if (transfer?.fetch === true) {
         const payload = requestScreenshotBytes(spec, base)
@@ -1318,6 +1564,8 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<()
   const transfer = resolved.bridgeCommand === undefined
     ? undefined
     : { fetch: true, directory: transferredScreenshotDir(resolved) }
+  const remoteDesktop = remoteDesktopInfo(resolved, hostname())
+  const reminder = createRemoteUseReminder(ctx, resolved, remoteDesktop)
   const disposers: Array<() => void> = []
 
   const validator = await loadHarnessValidator()
@@ -1336,12 +1584,15 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<()
   for (const spec of TOOL_SPECS) {
     if (broken.has(spec.suffix)) continue
     if (spec.mutating === true && !resolved.enableInput) continue
-    const definition = buildDefinition(spec, client, resolved.toolPrefix, resolved.launchTimeoutMs, transfer)
+    const definition = buildDefinition(spec, client, resolved.toolPrefix, resolved.launchTimeoutMs, transfer, {
+      remoteDesktop,
+      onUse: reminder === undefined ? undefined : (agent: unknown) => reminder.arm(reminderTarget(agent)),
+    })
     disposers.push(ctx.tools.register(definition))
   }
   const skipped = TOOL_SPECS.filter((spec) => broken.has(spec.suffix)).map((spec) => spec.suffix)
 
-  const skill = resolved.enableSkill ? skillRegistration(ctx, resolved) : undefined
+  const skill = resolved.enableSkill ? skillRegistration(ctx, remoteDesktop) : undefined
   if (skill !== undefined) disposers.push(skill)
 
   const startup = `dsh-cu: registered ${String(disposers.length)} computer-use entries `
@@ -1353,136 +1604,89 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<()
   console.error(startup)
 
   return async () => {
+    reminder?.dispose()
     for (const dispose of disposers.splice(0)) dispose()
     await client.dispose()
   }
 }
 
-/** The skill body: the loop that keeps an agent out of the usual traps. */
+/** The skill body: terse loop for agents. */
 export const SKILL_CONTENT = `# Plasma computer use
 
-Drive a KDE Plasma 6 Wayland desktop: windows, screenshots, pointer, keyboard,
-accessibility, flatpak apps.
+Drive KDE Plasma 6 Wayland: windows, screenshots, pointer, keyboard, a11y, flatpak.
 
-## The loop
+## Loop
 
-1. \`cu_status\` — confirm KWin, input injection, screenshots, accessibility, and
-   whether the session is locked. Do this once at the start and after any
-   failure; each capability fails on its own.
-2. \`cu_windows\` — find the target and take its KWin window id and geometry.
-3. \`cu_window\` with \`action: "activate"\` — focus it. Synthetic input lands on
-   whichever window has focus, so this is not optional.
-4. Observe, text first. \`cu_a11y_windows\` says whether the app publishes an
-   accessibility tree. If it does, read it with \`cu_a11y_find\` (\`query\`, \`app\`,
-   \`states\`) or \`cu_a11y_tree\` (\`app\`, \`role\`, \`maxElements\`): names, roles,
-   states, values, and text come back as JSON, so no image is needed. Element
-   \`text\` is cut at 200 characters; read a long document or editor from a
-   screenshot. Use \`cu_screenshot\` (read the PNG back with \`read_image\`) when the
-   app has no tree, the content is visual (a canvas, a game, a rendered page or
-   map), or the tree comes back empty.
-5. Act: \`cu_a11y_invoke\` for a named control, otherwise \`cu_mouse\`/\`cu_keyboard\`
-   at coordinates.
-6. Verify with the same kind of observation you used in step 4. Never assume a
-   click landed.
+1. \`cu_status\`: check KWin, input, screenshots, a11y, lock. Once at start; again after failure. Each capability fails alone.
+2. \`cu_windows\`: get window id + geometry.
+3. \`cu_window\` \`action: "activate"\`: focus. Input hits focused window only.
+4. Read text first. \`cu_a11y_windows\` says if app has tree. Read with \`cu_a11y_find\` (\`query\`, \`app\`, \`states\`) or \`cu_a11y_tree\` (\`app\`, \`role\`, \`maxElements\`). JSON gives names, roles, states, values, text. Element \`text\` cut at 200 chars. Long doc/editor: screenshot. Use \`cu_screenshot\` + \`read_image\` when no tree, visual content (canvas, game, page, map), or empty tree.
+5. Act: \`cu_a11y_invoke\` for named control; else \`cu_mouse\`/\`cu_keyboard\` at coords.
+6. Verify with same observation. Never assume click worked.
 
-## Waiting
+## Wait
 
-Wait inside the tool, not in your own loop. \`cu_windows\` and \`cu_screenshot\`
-take \`waitFor\` (a substring of the app id, caption, or resource name) and
-\`waitMs\` (the budget, default 15 s): the call returns the moment the window
-appears, so a cold application start costs one call instead of one call per
-poll. \`cu_launch\` already waits for the window it starts.
+Wait inside tool. \`cu_windows\`/\`cu_screenshot\` take \`waitFor\` (substring of app id, caption, resource name) and \`waitMs\` (budget, default 15 s). Returns when window appears. \`cu_launch\` waits for its window.
 
-Poll only for what no tool can wait for, and then poll cheaply: a one-second
-sleep plus a re-check, with a bounded attempt count, rather than one long sleep.
-A long sleep wastes the wall clock and still misses — the app may be ready in
-two seconds or forty, and the sleep only ever assumes the worst.
+Poll only what no tool waits for. Bounded cheap poll, 1 s cycle. No long sleep.
 
 ## Speed
 
-Your own turn latency dominates every real-time task; the tools are fast.
+* \`cu_batch\`: look, hold key, sleep, click, screenshot in one call. Held key acts across model turns; batch releases on time.
+* Hold, not latch. \`cu_keyboard\` \`hold\` releases itself. \`down\` lease = \`leaseMs\` (default 1 s). Never rely on \`up\`.
+* Wait in tool, not loop.
+* Verify once: end batch with one screenshot.
+* Small images: JPEG default (4 ms vs 70 ms PNG). \`format: "png"\` only for exact pixels. \`maxEdge\` shrinks. Prefer \`cu_a11y_invoke\` over pixel hunt.
+* Remote frames: remote bridge fetches frame and returns local path; \`read_image\` works. Batch screenshots same.
+* ScreenShot2 needs auth (\`tools/authorize-screenshot.sh\`). \`cu_status\` shows backend. Spectacle ~560 ms/frame; ScreenShot2 ~25 ms.
 
-* **Batch.** \`cu_batch\` runs a whole short sequence (look, hold a key, sleep,
-  click, screenshot) in one call. A key held across a model turn keeps acting
-  while you think; inside a batch it is released on time.
-* **Hold, do not latch.** \`cu_keyboard\` \`hold\` releases itself; \`down\` is a lease the
-  bridge releases after \`leaseMs\` (default 1 s). Never rely on sending \`up\`.
-* **Wait inside the tool** (above) instead of polling.
-* **Verify once.** End a batch with one screenshot step rather than one per action.
-* **Small images.** Screenshots are JPEG by default (4 ms to encode vs 70 ms for
-  PNG); pass \`format: "png"\` only when exact pixels matter, and \`maxEdge\` to
-  shrink what you read back. Prefer \`cu_a11y_invoke\` over pixel hunting when an
-  app publishes a tree.
-* **Remote frames.** When the desktop is reached through a remote bridge,
-  \`cu_screenshot\` fetches the frame over that bridge and returns a path on this
-  host, so \`read_image\` works without a shared filesystem. Screenshot steps
-  inside \`cu_batch\` take the same route.
-* **ScreenShot2 must be authorized** (\`tools/authorize-screenshot.sh\`).
-  \`cu_status\` reports the backend; Spectacle costs ~560 ms a frame, ScreenShot2
-  ~25 ms.
+## Coords
 
-## Coordinates
-
-Everything is global logical pixels: \`cu_windows\` rectangles, \`cu_a11y_find\`
-rectangles, \`cu_mouse\` targets. A screenshot is a window onto that same space:
-its result states the logical origin and size, and downscaled images carry the
-formula. Elements with \`unavailable\` set have no trustworthy rectangle — do not
-click them.
+Global logical pixels: \`cu_windows\`, \`cu_a11y_find\`, \`cu_mouse\`. Screenshot maps to same space; result gives logical origin/size; downscale formula included. Elements with \`unavailable\` have no trustworthy rect. Do not click.
 
 ## Flatpak
 
-Flatpak is not a special case for input or screenshots: KWin composites the
-window and the compositor-level injection reaches the sandbox. It does matter for
-identity and accessibility:
+Input + screenshots normal: KWin composites; compositor injection reaches sandbox. Identity + a11y differ:
 
-* \`cu_windows\` reports \`flatpakAppId\` for sandboxed windows.
-* A flatpak app's accessibility tree is published by its sandbox's
-  \`xdg-dbus-proxy\`, so AT-SPI reports the proxy's pid; \`cu_a11y_windows\` shows
-  both \`proxyPid\` and \`flatpakAppId\` so the two views line up.
-* Launch with \`cu_launch { appId }\`, which waits for the window belonging to that
-  app's cgroup scope.
-* If a flatpak app shows no widget tree, check \`cu_flatpak { appId }\`: the
-  sandbox may lack \`org.a11y.Bus\`, or toolkit accessibility may be off
-  (the accessibility tools turn it on, but the app may need a restart).
+* \`cu_windows\` gives \`flatpakAppId\`.
+* Flatpak a11y tree comes via sandbox \`xdg-dbus-proxy\`; AT-SPI shows proxy pid. \`cu_a11y_windows\` gives \`proxyPid\` + \`flatpakAppId\`.
+* \`cu_launch { appId }\` waits for window in app cgroup scope.
+* No tree? \`cu_flatpak { appId }\`: sandbox may lack \`org.a11y.Bus\`, or a11y off (tools enable it; app may need restart).
 
 ## Traps
 
-* **Locked session.** \`cu_status\` reports it. Screenshots show the lock screen
-  and input lands on it; unlock before driving anything.
-* **Blank frames.** A uniform single-colour screenshot means the display is
-  powered off, the compositor is not rendering, or the session is locked — the
-  result says which when it can. Synthetic input usually wakes the display.
-* **US-QWERTY typing.** \`cu_keyboard\` types US-QWERTY keycodes. For other
-  characters use \`unicode: true\`, which pastes via the clipboard and restores it.
-* **Terminals.** The clipboard path refuses to paste into a terminal whose paste
-  chord is unknown, because a wrong chord sends \`^V\` to the shell.
-* **No tree.** Wine, Flutter, and some Electron apps publish nothing usable;
-  fall back to screenshot plus coordinates.
+* Locked: \`cu_status\` reports. Screenshot = lock screen; input hits it. Unlock first.
+* Blank frame: uniform color = display off, no compositor render, or locked. Result says when it can. Input usually wakes.
+* Typing: \`cu_keyboard\` = US-QWERTY keycodes. Other chars: \`unicode: true\` (clipboard paste, restores clipboard).
+* Terminals: paste refuses when chord unknown (wrong chord sends \`^V\`).
+* No tree: Wine, Flutter, some Electron. Use screenshot + coords.
 `
 
 /**
  * Register the bundled usage skill when the deployment provides `ctx.skills`.
  * @param ctx - plugin context.
- * @param config - resolved configuration.
+ * @param remoteDesktop - remote desktop identity; omitted for a local bridge.
  * @returns a disposer, or undefined when skills are unavailable.
  */
-function skillRegistration(ctx: PluginContext, config: ResolvedConfig): (() => void) | undefined {
+function skillRegistration(ctx: PluginContext, remoteDesktop?: RemoteDesktop): (() => void) | undefined {
   const skills = ctx.get?.('skills') as { register?: (skill: unknown) => () => void } | undefined
   if (skills?.register === undefined) return undefined
+  const banner = remoteDesktop === undefined ? undefined : remoteDesktopBanner(remoteDesktop)
+  const host = remoteDesktop?.name === undefined ? 'the remote desktop' : `the remote desktop "${remoteDesktop.name}"`
+  const description = 'Drive a KDE Plasma 6 Wayland desktop with the cu_ tools: find and activate windows, take verifiable '
+    + 'screenshots, inject pointer and keyboard input, use the AT-SPI accessibility tree, and launch or '
+    + 'inspect flatpak apps.'
+  const whenToUse = 'Use for any request to operate the Linux desktop: open or drive a GUI app, click or type into one, '
+    + 'take a screenshot, inspect a window or its widgets, or work with a flatpak app.'
   return skills.register({
     name: 'plasma-computer-use',
-    description:
-      'Drive a KDE Plasma 6 Wayland desktop with the cu_ tools: find and activate windows, take verifiable '
-      + 'screenshots, inject pointer and keyboard input, use the AT-SPI accessibility tree, and launch or '
-      + 'inspect flatpak apps.',
-    whenToUse:
-      'Use for any request to operate the Linux desktop: open or drive a GUI app, click or type into one, '
-      + 'take a screenshot, inspect a window or its widgets, or work with a flatpak app.',
+    description: banner === undefined ? description : `${banner}\n\n${description}`,
+    whenToUse: banner === undefined ? whenToUse : `Use when operating ${host}, not the local DSH host. ${whenToUse}`,
     // The skill registry loads a runtime skill only when it carries an origin
     // bucket; omitting `source` registers fine and then fails on every load
     // with 'loaded skill "plasma-computer-use" source must be a string'.
     source: 'bundled',
-    content: SKILL_CONTENT,
+    content: banner === undefined ? SKILL_CONTENT : `${banner}\n\n${SKILL_CONTENT}`,
     invocation: { modelInvocable: true, userInvocable: true },
   })
 }

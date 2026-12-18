@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import os
+import socket
 import sys
 import time
 import unittest
@@ -21,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
-from dsh_cu_bridge import atspi, eis, flatpak, idle, keys, kwin, leases, rpc, session, shot, wait, wake  # noqa: E402
+from dsh_cu_bridge import atspi, eis, flatpak, idle, keys, kwin, leases, rpc, session, shot, status, wait, wake  # noqa: E402
 
 
 def _window_matches(window: dict, **filters: str) -> bool:
@@ -1231,3 +1232,10 @@ class IdleScreenOffTests(unittest.TestCase):
                 mock.patch.object(bridge.sys, "stdin", io.StringIO("")):
             bridge._serve_requests(io.StringIO())
         ensure.assert_called_once_with()
+
+
+class StatusHostNameTests(unittest.TestCase):
+    """The bridge reports the host it runs on, so a remote desktop names itself."""
+
+    def test_self_report_names_the_desktop_host(self) -> None:
+        self.assertEqual(status._self_report()["hostname"], socket.gethostname())

@@ -17,12 +17,18 @@ import {
   compileParameters,
   BridgeClient,
   buildDefinition,
+  createRemoteUseReminder,
+  deliverReminder,
   findPackageRoot,
   launcherPath,
   LAUNCHER_RELATIVE_PATH,
   name,
+  remoteDesktopBanner,
+  remoteDesktopInfo,
+  RemoteUseReminder,
   renderResult,
   renderScreenshot,
+  reminderTarget,
   resolveConfig,
   loadHarnessValidator,
   structuralSchemaProblems,
@@ -43,6 +49,7 @@ assert.equal(defaults.enableInput, true)
 assert.equal(defaults.enableSkill, true)
 assert.equal(defaults.requestTimeoutMs, 60_000)
 assert.equal(defaults.launchTimeoutMs, 20_000)
+assert.equal(defaults.stillUsingMinutes, 30)
 
 const overridden = resolveConfig({
   python: '/usr/bin/python3.14',
@@ -58,6 +65,13 @@ assert.equal(overridden.env.DSH_CU_STATE_DIR, '/tmp/state')
 assert.throws(() => resolveConfig({ requestTimeoutMs: -1 }), /requestTimeoutMs must be a positive number/)
 assert.throws(() => resolveConfig({ toolPrefix: '9bad' }), /toolPrefix must match/)
 assert.throws(() => resolveConfig({ scriptDir: 42 as unknown as string }), /scriptDir must be a string/)
+assert.throws(() => resolveConfig({ desktopName: 42 as unknown as string }), /desktopName must be a string/)
+assert.throws(() => resolveConfig({ stillUsingMinutes: -1 }), /stillUsingMinutes must be a non-negative number/)
+assert.throws(() => resolveConfig({ stillUsingMinutes: Number.NaN }), /stillUsingMinutes must be a non-negative number/)
+assert.equal(resolveConfig({ stillUsingMinutes: 0 }).stillUsingMinutes, 0, '0 disables the remote-desktop check-in')
+assert.equal(resolveConfig({ stillUsingMinutes: 45 }).stillUsingMinutes, 45)
+assert.equal(defaults.desktopName, undefined)
+assert.equal(resolveConfig({ desktopName: '  ally  ' }).desktopName, 'ally')
 
 // An empty string means "not configured", not "use the empty path".
 assert.equal(resolveConfig({ scriptDir: '   ' }).scriptDir, undefined)
@@ -149,6 +163,172 @@ const listDefinition = buildDefinition(
 ) as { isConcurrencySafe(args: unknown): boolean }
 assert.equal(listDefinition.isConcurrencySafe({}), true)
 
+// Remote tools name the remote desktop and the DSH host on every description
+// and result, so an agent cannot mistake the remote desktop for its own host.
+const remoteBanner = 'Remote desktop "ally" (DSH host: agentvm). cu_* = remote; bash/file = agentvm. Do not mix.'
+assert.equal(remoteDesktopBanner({ host: 'agentvm', name: 'ally' }), remoteBanner)
+assert.equal(remoteDesktopInfo(resolveConfig({}), 'agentvm'), undefined, 'a local bridge has no remote identity')
+assert.deepEqual(
+  remoteDesktopInfo(resolveConfig({ bridgeCommand: ['tailcat', 'tcABC'], desktopName: 'ally' }), 'agentvm'),
+  { host: 'agentvm', name: 'ally' },
+)
+{
+  const named = buildDefinition(
+    TOOL_SPECS.find((spec) => spec.suffix === 'status')!,
+    { request: async () => ({ ok: true }) } as unknown as BridgeClient,
+    'cu_',
+    20_000,
+    undefined,
+    { remoteDesktop: { host: 'agentvm', name: 'ally' } },
+  ) as {
+    description: string
+    output: { render(args: unknown, value: unknown): Array<{ type: string, text: string }> }
+  }
+  assert.ok(named.description.startsWith(`${remoteBanner}\n\n`), 'remote tool descriptions carry the banner')
+  assert.ok(named.output.render({}, { ok: true })[0].text.startsWith(`${remoteBanner}\n\n`), 'remote results carry the banner')
+}
+
+// Every remote tool call arms the agent's check-in, even if the bridge call
+// itself fails (the attempt may already have woken the remote display).
+{
+  const used: unknown[] = []
+  const agent = { id: 'agent-1', session: { header: { id: 'agent-1' } } }
+  const hooked = buildDefinition(
+    TOOL_SPECS.find((spec) => spec.suffix === 'status')!,
+    { request: async () => ({ ok: true }) } as unknown as BridgeClient,
+    'cu_',
+    20_000,
+    undefined,
+    { onUse: (usedAgent: unknown) => used.push(usedAgent) },
+  ) as { execute(args: Record<string, unknown>, exec: { signal: AbortSignal, agent?: unknown }): Promise<unknown> }
+  await hooked.execute({}, { signal: new AbortController().signal, agent })
+  assert.deepEqual(used, [agent])
+
+  const failing = buildDefinition(
+    TOOL_SPECS.find((spec) => spec.suffix === 'status')!,
+    { request: async () => { throw new Error('bridge down') } } as unknown as BridgeClient,
+    'cu_',
+    20_000,
+    undefined,
+    { onUse: (usedAgent: unknown) => used.push(usedAgent) },
+  ) as { execute(args: Record<string, unknown>, exec: { signal: AbortSignal, agent?: unknown }): Promise<unknown> }
+  await assert.rejects(() => failing.execute({}, { signal: new AbortController().signal, agent }), /bridge down/)
+  assert.equal(used.length, 2, 'a failed remote attempt still arms the check-in')
+}
+
+// --- remote-desktop check-in -------------------------------------------------
+
+assert.deepEqual(reminderTarget({
+  id: 'session-1',
+  session: { header: { id: 'session-1', origin: 'user', delegationDepth: 0 } },
+}), { id: 'session-1', header: { id: 'session-1', origin: 'user', delegationDepth: 0 } })
+assert.equal(reminderTarget({ id: 'bare' })?.id, 'bare')
+assert.equal(reminderTarget({ id: '   ' }), undefined)
+assert.equal(reminderTarget(undefined), undefined)
+
+{
+  let nextHandle = 0
+  const scheduled = new Map<number, { run: () => void, ms: number }>()
+  const timers = {
+    set(run: () => void, ms: number) {
+      const handle = ++nextHandle
+      scheduled.set(handle, { run, ms })
+      return handle
+    },
+    clear(handle: unknown) {
+      scheduled.delete(handle as number)
+    },
+  }
+  const deliveries: Array<{ id: string, header: unknown, message: string }> = []
+  const reminder = new RemoteUseReminder({
+    delayMs: 30 * 60_000,
+    timers,
+    desktopLabel: 'the remote desktop "ally"',
+    deliver: (target, message) => {
+      deliveries.push({ id: target.id, header: target.header, message })
+    },
+  })
+  reminder.arm({ id: 'session-1', header: { id: 'session-1' } })
+  assert.equal(scheduled.size, 1, 'one use arms exactly one check-in')
+  const [firstHandle, first] = [...scheduled.entries()][0]
+  assert.equal(first.ms, 30 * 60_000, 'the default check-in is 30 minutes')
+
+  // Another use of the same session replaces the pending check-in instead of
+  // stacking a second one behind it.
+  reminder.arm({ id: 'session-1', header: { id: 'session-1' } })
+  assert.equal(scheduled.size, 1, 're-arming clears the previous check-in')
+  assert.equal(scheduled.has(firstHandle), false)
+  const [handle, entry] = [...scheduled.entries()][0]
+  scheduled.delete(handle)
+  entry.run()
+  assert.equal(deliveries.length, 1)
+  assert.equal(deliveries[0].id, 'session-1')
+  assert.match(deliveries[0].message, /still using the remote desktop/i)
+  assert.match(deliveries[0].message, /the remote desktop "ally"/)
+  assert.match(deliveries[0].message, /30 minutes/)
+  assert.equal(scheduled.size, 0, 'the check-in is one-shot')
+
+  // A disposed plugin cancels the pending check-in.
+  reminder.arm({ id: 'session-1', header: { id: 'session-1' } })
+  assert.equal(scheduled.size, 1)
+  reminder.dispose()
+  assert.equal(scheduled.size, 0)
+  reminder.dispose()
+}
+
+{
+  // Delivery routes a subagent to the subagent runtime and everyone else to
+  // the session controller.
+  const calls: Array<{ service: string, request: Record<string, unknown> }> = []
+  const routeCtx: PluginContext = {
+    tools: { register: () => () => {} },
+    get(service: string) {
+      if (service === 'subagents') {
+        return { prompt: async (request: Record<string, unknown>) => { calls.push({ service, request }) } }
+      }
+      if (service === 'sessionController') {
+        return { prompt: async (request: Record<string, unknown>) => { calls.push({ service, request }) } }
+      }
+      return undefined
+    },
+  }
+  await deliverReminder(routeCtx, { id: 'main-1', header: { id: 'main-1' } }, 'hello')
+  await deliverReminder(routeCtx, { id: 'child-1', header: { id: 'child-1', origin: 'subagent' } }, 'hello')
+  await deliverReminder(routeCtx, { id: 'child-2', header: { id: 'child-2', delegationDepth: 1 } }, 'hello')
+
+  assert.equal(calls.length, 3)
+  assert.equal(calls[0].service, 'sessionController')
+  assert.equal(calls[0].request.sessionId, 'main-1')
+  assert.equal(calls[0].request.mode, 'queue')
+  assert.match(String(calls[0].request.requestId), /^[0-9a-f-]{36}$/)
+  assert.deepEqual(calls[0].request.content, [{ type: 'text', text: 'hello' }])
+  assert.equal(calls[1].service, 'subagents')
+  assert.equal(calls[1].request.childSessionId, 'child-1')
+  assert.equal(calls[1].request.delivery, 'queue')
+  assert.equal(calls[2].service, 'subagents')
+  assert.equal(calls[2].request.childSessionId, 'child-2')
+
+  await assert.rejects(
+    () => deliverReminder({ tools: { register: () => () => {} } }, { id: 'gone' }, 'hello'),
+    /session controller is not mounted/,
+  )
+}
+
+{
+  // The check-in exists only for a remote bridge; a local desktop and a
+  // disabled interval never schedule one.
+  const gating = fakeContext()
+  assert.equal(createRemoteUseReminder(gating.ctx, resolveConfig({})), undefined, 'a local bridge never pings')
+  assert.equal(
+    createRemoteUseReminder(gating.ctx, resolveConfig({ bridgeCommand: ['tailcat', 'tcABC'], stillUsingMinutes: 0 })),
+    undefined,
+    'stillUsingMinutes: 0 disables the remote check-in',
+  )
+  const remote = createRemoteUseReminder(gating.ctx, resolveConfig({ bridgeCommand: ['tailcat', 'tcABC'] }))
+  assert.ok(remote instanceof RemoteUseReminder)
+  remote?.dispose()
+}
+
 // --- rendering ---------------------------------------------------------------
 
 assert.match(renderResult({ a: 1 }), /"a": 1/)
@@ -172,9 +352,11 @@ assert.match(shotText, /the session is locked/)
 // --- registration ------------------------------------------------------------
 
 interface Registered { name: string, description: string }
+interface RegisteredSkill { name: string, description: string, whenToUse: string, content: string }
 
-function fakeContext(): { ctx: PluginContext, registered: Registered[], order: string[] } {
+function fakeContext(): { ctx: PluginContext, registered: Registered[], skills: RegisteredSkill[], order: string[] } {
   const registered: Registered[] = []
+  const skills: RegisteredSkill[] = []
   const order: string[] = []
   const ctx: PluginContext = {
     tools: {
@@ -191,7 +373,8 @@ function fakeContext(): { ctx: PluginContext, registered: Registered[], order: s
       if (service !== 'skills') return undefined
       return {
         register(skill: unknown) {
-          const entry = skill as { name: string }
+          const entry = skill as RegisteredSkill
+          skills.push(entry)
           order.push(`skill:${entry.name}`)
           return () => order.push(`dispose-skill:${entry.name}`)
         },
@@ -202,7 +385,7 @@ function fakeContext(): { ctx: PluginContext, registered: Registered[], order: s
       return () => listener()
     },
   }
-  return { ctx, registered, order }
+  return { ctx, registered, skills, order }
 }
 
 const full = fakeContext()
@@ -219,6 +402,28 @@ assert.ok(readOnly.registered.every((tool) => !mutating.includes(tool.name.repla
 const prefixed = fakeContext()
 await apply(prefixed.ctx, { toolPrefix: 'desk_', enableSkill: false })
 assert.ok(prefixed.registered.some((tool) => tool.name === 'desk_mouse'))
+
+// A remote deployment labels every tool, result and the skill with the remote
+// desktop and the DSH host.
+const labelled = fakeContext()
+const labelledTeardown: unknown = await apply(labelled.ctx, {
+  bridgeCommand: ['tailcat', 'tcABC'],
+  desktopName: 'ally',
+  enableSkill: true,
+})
+const bannerStart = 'Remote desktop "ally" (DSH host: '
+assert.ok(labelled.registered.every((tool) => tool.description.startsWith(bannerStart)))
+assert.ok(labelled.registered.every((tool) => tool.description.includes('cu_* = remote; bash/file = ')))
+const labelledSkill = labelled.skills.find((skill) => skill.name === 'plasma-computer-use')
+assert.ok(labelledSkill !== undefined)
+assert.ok(labelledSkill.description.startsWith(bannerStart))
+assert.ok(labelledSkill.content.startsWith(bannerStart))
+assert.match(labelledSkill.whenToUse, /not the local DSH host/)
+assert.ok(
+  full.registered.every((tool) => !tool.description.startsWith(bannerStart)),
+  'a local bridge keeps its old descriptions',
+)
+await (labelledTeardown as () => Promise<void>)()
 
 // --- bridge protocol against a fake launcher ---------------------------------
 
