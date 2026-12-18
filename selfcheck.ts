@@ -50,6 +50,7 @@ assert.equal(defaults.enableSkill, true)
 assert.equal(defaults.requestTimeoutMs, 60_000)
 assert.equal(defaults.launchTimeoutMs, 20_000)
 assert.equal(defaults.stillUsingMinutes, 30)
+assert.equal(defaults.machineName, undefined)
 
 const overridden = resolveConfig({
   python: '/usr/bin/python3.14',
@@ -76,6 +77,12 @@ assert.throws(
   () => resolveConfig({ desktopName: 'not a machine' }),
   /desktopName must match \[A-Za-z0-9_-\]+/,
   'the desktop name becomes a tool suffix and a filename suffix, so it must be path- and name-safe',
+)
+assert.equal(resolveConfig({ machineName: '  ally  ' }).machineName, 'ally')
+assert.throws(
+  () => resolveConfig({ machineName: 'not a machine' }),
+  /machineName must match \[A-Za-z0-9_-\]+/,
+  'the machine name is shown in payloads, so it must be a safe label',
 )
 
 // An empty string means "not configured", not "use the empty path".
@@ -181,6 +188,22 @@ assert.deepEqual(
   remoteDesktopInfo(resolveConfig({ bridgeCommand: ['tailcat', 'tcABC'], desktopName: 'ally' }), 'agentvm'),
   { host: 'agentvm', name: 'ally' },
 )
+const remoteAccessBanner = 'Remote desktop "remote_access" (machine: ally) — NOT this machine; bash/file = agentvm. cu_*_remote_access drive that desktop only. Do not mix.'
+assert.equal(
+  remoteDesktopBanner({ host: 'agentvm', name: 'remote_access', machineName: 'ally' }),
+  remoteAccessBanner,
+)
+assert.equal(
+  remoteDesktopBanner({ host: 'agentvm', name: 'remote_access' }),
+  'Remote desktop "remote_access" — NOT this machine; bash/file = agentvm. cu_*_remote_access drive that desktop only. Do not mix.',
+)
+assert.deepEqual(
+  remoteDesktopInfo(
+    resolveConfig({ bridgeCommand: ['tailcat', 'tcABC'], desktopName: 'remote_access', machineName: 'ally' }),
+    'agentvm',
+  ),
+  { host: 'agentvm', name: 'remote_access', machineName: 'ally' },
+)
 {
   const named = buildDefinition(
     TOOL_SPECS.find((spec) => spec.suffix === 'status')!,
@@ -198,6 +221,23 @@ assert.deepEqual(
   assert.equal(named.name, 'cu_status_ally', 'a remote desktop name suffixes the tool name')
   assert.ok(named.description.startsWith(`${remoteBanner}\n\n`), 'remote tool descriptions carry the banner')
   assert.ok(named.output.render({}, { ok: true })[0].text.startsWith(`${remoteBanner}\n\n`), 'remote results carry the banner')
+
+  const remoteAccessStatus = buildDefinition(
+    TOOL_SPECS.find((spec) => spec.suffix === 'status')!,
+    { request: async () => ({ ok: true }) } as unknown as BridgeClient,
+    'cu_',
+    20_000,
+    undefined,
+    { remoteDesktop: { host: 'agentvm', name: 'remote_access', machineName: 'ally' } },
+  ) as {
+    name: string
+    description: string
+    execute(args: Record<string, unknown>, exec: { signal: AbortSignal }): Promise<Record<string, unknown>>
+  }
+  assert.equal(remoteAccessStatus.name, 'cu_status_remote_access')
+  assert.ok(remoteAccessStatus.description.startsWith(`${remoteAccessBanner}\n\n`))
+  const remoteAccessValue = await remoteAccessStatus.execute({}, { signal: new AbortController().signal })
+  assert.equal(remoteAccessValue.machineName, 'ally', 'the status payload names the machine behind the remote bridge')
 
   const namedWindow = buildDefinition(
     TOOL_SPECS.find((spec) => spec.suffix === 'window')!,
@@ -483,6 +523,25 @@ assert.ok(
   'a local bridge keeps its old descriptions',
 )
 await (labelledTeardown as () => Promise<void>)
+
+// A generic remote-access deployment keeps the tool suffix generic while the
+// payload still names the actual machine behind the bridge.
+{
+  const generic = fakeContext()
+  const genericTeardown: unknown = await apply(generic.ctx, {
+    bridgeCommand: ['tailcat', 'tcABC'],
+    desktopName: 'remote_access',
+    machineName: 'ally',
+    enableSkill: true,
+  })
+  assert.ok(generic.registered.every((tool) => tool.name.endsWith('_remote_access')))
+  assert.ok(generic.registered.every((tool) => tool.description.startsWith(remoteAccessBanner)))
+  const genericSkill = generic.skills.find((skill) => skill.name === 'plasma-computer-use-remote_access')
+  assert.ok(genericSkill !== undefined)
+  assert.ok(genericSkill.description.startsWith(remoteAccessBanner))
+  assert.ok(genericSkill.content.startsWith(remoteAccessBanner))
+  await (genericTeardown as () => Promise<void>)()
+}
 
 // A remote bridge without a desktopName keeps the plain cu_* tool names; there
 // is no machine name to append.

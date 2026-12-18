@@ -284,7 +284,8 @@ matches on the executable path. Point `DSH_CU_PYTHON` at a dedicated interpreter
     toolPrefix: cu_
     enableInput: true                     # false = observation-only surface
     enableSkill: true
-    desktopName: ally                     # remote machine; suffixes tools and screenshot names
+    desktopName: remote_access            # generic remote label; suffixes tools and screenshot names
+    machineName: ally                     # actual machine behind the bridge; shown in payloads
     stillUsingMinutes: 30                 # remote check-in; 0 = off
     env: {}
 ```
@@ -328,24 +329,29 @@ JSON frames on stdout with diagnostics on stderr.
 The bridge enables the desktop's idle screen-off by default (see
 Configuration), so the remote display goes dark while nobody is using it.
 
-**A named remote desktop renames its tools.** With `desktopName: ally`, the
-tools are `cu_status_ally`, `cu_windows_ally`, `cu_screenshot_ally`,
-`cu_mouse_ally`, `cu_keyboard_ally`, and so on — plus the suffix on every tool
-name, parameter description, skill body and result, so an agent cannot mistake
-the remote desktop for the local DSH host. Fetched screenshots get the same
-suffix in their local filename (`shot_ally.jpg`, `dsh-cu-workspace_ally.jpg`),
-and an explicit `saveTo` file gets `_ally` before its extension. Unset
-`desktopName` keeps the plain `cu_*` names.
+**A named remote desktop renames its tools.** With `desktopName: remote_access`,
+the tools are `cu_status_remote_access`, `cu_windows_remote_access`,
+`cu_screenshot_remote_access`, `cu_mouse_remote_access`,
+`cu_keyboard_remote_access`, and so on — plus the suffix on every tool name,
+parameter description, skill body and result, so an agent cannot mistake the
+remote desktop for the local DSH host. Fetched screenshots get the same suffix
+in their local filename (`shot_remote_access.jpg`,
+`dsh-cu-workspace_remote_access.jpg`), and an explicit `saveTo` file gets
+`_remote_access` before its extension. Unset `desktopName` keeps the plain
+`cu_*` names.
 
-Every remote tool description, tool result and the bundled skill starts with
-the desktop identity:
+`desktopName` is the generic remote label. Set `machineName` to the actual
+machine behind the bridge (for example `ally`); it is shown in every remote
+banner and in the `cu_status_<desktopName>` payload, while the tool suffix stays
+generic. Every remote tool description, tool result and the bundled skill starts
+with the desktop identity:
 
 ```
-Remote desktop "ally" — NOT this machine; bash/file = agentvm. cu_*_ally drive that desktop only. Do not mix.
+Remote desktop "remote_access" (machine: ally) — NOT this machine; bash/file = agentvm. cu_*_remote_access drive that desktop only. Do not mix.
 ```
 
-`cu_status_ally` also reports the bridge host's `hostname` in `self.hostname`.
-A local bridge has no banner and no suffix.
+`cu_status_remote_access` includes `machineName: "ally"` in its payload. A local
+bridge has no banner and no suffix.
 
 Every remote `cu_*_<desktopName>` call arms a one-shot timer for that agent session. A fresh
 call resets it. After `stillUsingMinutes` (default 30) without another call,
