@@ -48,6 +48,8 @@ export declare const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 export declare const DEFAULT_LAUNCH_TIMEOUT_MS = 20000;
 /** Default long-edge bound for screenshots; 0 keeps the capture at full size. */
 export declare const DEFAULT_SCREENSHOT_MAX_EDGE = 0;
+/** Default minutes before a remote-desktop agent is asked whether it still needs the desktop. */
+export declare const DEFAULT_STILL_USING_MINUTES = 30;
 /** How long a disposed bridge gets to exit on its own before it is killed (ms). */
 export declare const DISPOSE_GRACE_MS = 2000;
 /**
@@ -95,6 +97,17 @@ export interface Config {
     enableInput?: boolean;
     /** Register the bundled skill that explains the observe/act/verify loop. Default true. */
     enableSkill?: boolean;
+    /**
+     * Name shown for the remote desktop in tool descriptions, tool results and the
+     * idle check-in. Default `remote desktop`. Ignored for a local bridge.
+     */
+    desktopName?: string;
+    /**
+     * Minutes after the last remote computer-use call before the agent is asked
+     * whether it still needs the remote desktop. Default 30; 0 disables. Only a
+     * `bridgeCommand` (remote) deployment arms the timer.
+     */
+    stillUsingMinutes?: number;
     /** Extra environment variables for the bridge, merged last. */
     env?: Record<string, string>;
 }
@@ -124,6 +137,8 @@ export interface ResolvedConfig {
     toolPrefix: string;
     enableInput: boolean;
     enableSkill: boolean;
+    desktopName: string | undefined;
+    stillUsingMinutes: number;
     env: Record<string, string>;
 }
 /** How a screenshot result from an external bridge is made readable locally. */
@@ -152,6 +167,90 @@ export declare class BridgeError extends Error {
  * @returns the resolved configuration.
  */
 export declare function resolveConfig(config?: Config): ResolvedConfig;
+/** Identity of the desktop behind a remote bridge. */
+export interface RemoteDesktop {
+    /** Hostname of the DSH host; bash and file tools act there. */
+    host: string;
+    /** Configured remote desktop name, such as `ally`. */
+    name?: string;
+}
+/**
+ * Resolve the remote desktop identity from a configuration.
+ * @param config - resolved plugin configuration.
+ * @param localHost - hostname of the DSH host.
+ * @returns undefined for a local bridge.
+ */
+export declare function remoteDesktopInfo(config: ResolvedConfig, localHost: string): RemoteDesktop | undefined;
+/**
+ * Short identity line carried by every remote tool description and result.
+ * @param desktop - remote desktop identity.
+ * @returns the banner text.
+ */
+export declare function remoteDesktopBanner(desktop: RemoteDesktop): string;
+/** A session that receives the remote-desktop idle check-in. */
+export interface ReminderTarget {
+    id: string;
+    header?: {
+        id?: string;
+        origin?: string;
+        delegationDepth?: number;
+    };
+}
+/** Timer hooks, injectable so tests use a fake clock. */
+export interface ReminderTimers {
+    set(callback: () => void, ms: number): unknown;
+    clear(handle: unknown): void;
+}
+/** True for a session that belongs to a subagent. */
+export declare function isSubagentHeader(header: ReminderTarget['header']): boolean;
+/**
+ * Extract the session identity that made a tool call.
+ * @param agent - the harness Agent passed to tool execution.
+ * @returns the session id and the header fields that choose the delivery route.
+ */
+export declare function reminderTarget(agent: unknown): ReminderTarget | undefined;
+/**
+ * Queue a text prompt into the session that used the remote desktop.
+ * @param ctx - plugin context with `sessionController` or `subagents`.
+ * @param target - session identity.
+ * @param message - prompt text.
+ */
+export declare function deliverReminder(ctx: PluginContext, target: ReminderTarget, message: string): Promise<void>;
+/** Options for a remote-desktop idle check-in. */
+export interface RemoteUseReminderOptions {
+    delayMs: number;
+    deliver: (target: ReminderTarget, message: string) => Promise<void> | void;
+    timers?: ReminderTimers;
+    desktopLabel?: string;
+    onError?: (error: unknown) => void;
+}
+/**
+ * Per-agent one-shot timer armed by remote computer use. A fresh use resets
+ * the timer; expiry asks that same agent whether it still needs the desktop.
+ */
+export declare class RemoteUseReminder {
+    private readonly delayMs;
+    private readonly deliver;
+    private readonly timers;
+    private readonly desktopLabel;
+    private readonly onError;
+    private readonly pending;
+    private disposed;
+    constructor(options: RemoteUseReminderOptions);
+    /** Arm, or re-arm, this agent's check-in. */
+    arm(target: ReminderTarget | undefined): void;
+    /** Cancel every pending check-in. */
+    dispose(): void;
+}
+/**
+ * Build the check-in for a remote bridge. Local bridges and `0` minutes never
+ * get one.
+ * @param ctx - plugin context for prompt delivery.
+ * @param config - resolved configuration.
+ * @param desktop - derived remote identity; computed when omitted.
+ * @returns the reminder, or undefined when it does not apply.
+ */
+export declare function createRemoteUseReminder(ctx: PluginContext, config: ResolvedConfig, desktop?: RemoteDesktop | undefined): RemoteUseReminder | undefined;
 /**
  * Walk up from a module URL until the `package.json` naming this package is
  * found, so the plugin works both from `lib/` and straight from `index.ts`.
@@ -333,9 +432,13 @@ export declare const TOOL_SPECS: readonly ToolSpec[];
  * @param prefix - tool-name prefix.
  * @param launchTimeoutMs - budget for the launching tool.
  * @param transfer - remote screenshot transfer settings; omitted for a local bridge.
+ * @param hooks - remote identity and per-call callback.
  * @returns the definition to register.
  */
-export declare function buildDefinition(spec: ToolSpec, client: BridgeClient, prefix: string, launchTimeoutMs: number, transfer?: ScreenshotTransfer): unknown;
+export declare function buildDefinition(spec: ToolSpec, client: BridgeClient, prefix: string, launchTimeoutMs: number, transfer?: ScreenshotTransfer, hooks?: {
+    onUse?: (agent: unknown) => void;
+    remoteDesktop?: RemoteDesktop;
+}): unknown;
 /**
  * Register the computer-use tool surface.
  *
@@ -354,6 +457,6 @@ export declare function buildDefinition(spec: ToolSpec, client: BridgeClient, pr
  * @param config - optional plugin configuration.
  */
 export declare function apply(ctx: PluginContext, config?: Config): Promise<() => Promise<void>>;
-/** The skill body: the loop that keeps an agent out of the usual traps. */
-export declare const SKILL_CONTENT = "# Plasma computer use\n\nDrive a KDE Plasma 6 Wayland desktop: windows, screenshots, pointer, keyboard,\naccessibility, flatpak apps.\n\n## The loop\n\n1. `cu_status` \u2014 confirm KWin, input injection, screenshots, accessibility, and\n   whether the session is locked. Do this once at the start and after any\n   failure; each capability fails on its own.\n2. `cu_windows` \u2014 find the target and take its KWin window id and geometry.\n3. `cu_window` with `action: \"activate\"` \u2014 focus it. Synthetic input lands on\n   whichever window has focus, so this is not optional.\n4. Observe, text first. `cu_a11y_windows` says whether the app publishes an\n   accessibility tree. If it does, read it with `cu_a11y_find` (`query`, `app`,\n   `states`) or `cu_a11y_tree` (`app`, `role`, `maxElements`): names, roles,\n   states, values, and text come back as JSON, so no image is needed. Element\n   `text` is cut at 200 characters; read a long document or editor from a\n   screenshot. Use `cu_screenshot` (read the PNG back with `read_image`) when the\n   app has no tree, the content is visual (a canvas, a game, a rendered page or\n   map), or the tree comes back empty.\n5. Act: `cu_a11y_invoke` for a named control, otherwise `cu_mouse`/`cu_keyboard`\n   at coordinates.\n6. Verify with the same kind of observation you used in step 4. Never assume a\n   click landed.\n\n## Waiting\n\nWait inside the tool, not in your own loop. `cu_windows` and `cu_screenshot`\ntake `waitFor` (a substring of the app id, caption, or resource name) and\n`waitMs` (the budget, default 15 s): the call returns the moment the window\nappears, so a cold application start costs one call instead of one call per\npoll. `cu_launch` already waits for the window it starts.\n\nPoll only for what no tool can wait for, and then poll cheaply: a one-second\nsleep plus a re-check, with a bounded attempt count, rather than one long sleep.\nA long sleep wastes the wall clock and still misses \u2014 the app may be ready in\ntwo seconds or forty, and the sleep only ever assumes the worst.\n\n## Speed\n\nYour own turn latency dominates every real-time task; the tools are fast.\n\n* **Batch.** `cu_batch` runs a whole short sequence (look, hold a key, sleep,\n  click, screenshot) in one call. A key held across a model turn keeps acting\n  while you think; inside a batch it is released on time.\n* **Hold, do not latch.** `cu_keyboard` `hold` releases itself; `down` is a lease the\n  bridge releases after `leaseMs` (default 1 s). Never rely on sending `up`.\n* **Wait inside the tool** (above) instead of polling.\n* **Verify once.** End a batch with one screenshot step rather than one per action.\n* **Small images.** Screenshots are JPEG by default (4 ms to encode vs 70 ms for\n  PNG); pass `format: \"png\"` only when exact pixels matter, and `maxEdge` to\n  shrink what you read back. Prefer `cu_a11y_invoke` over pixel hunting when an\n  app publishes a tree.\n* **Remote frames.** When the desktop is reached through a remote bridge,\n  `cu_screenshot` fetches the frame over that bridge and returns a path on this\n  host, so `read_image` works without a shared filesystem. Screenshot steps\n  inside `cu_batch` take the same route.\n* **ScreenShot2 must be authorized** (`tools/authorize-screenshot.sh`).\n  `cu_status` reports the backend; Spectacle costs ~560 ms a frame, ScreenShot2\n  ~25 ms.\n\n## Coordinates\n\nEverything is global logical pixels: `cu_windows` rectangles, `cu_a11y_find`\nrectangles, `cu_mouse` targets. A screenshot is a window onto that same space:\nits result states the logical origin and size, and downscaled images carry the\nformula. Elements with `unavailable` set have no trustworthy rectangle \u2014 do not\nclick them.\n\n## Flatpak\n\nFlatpak is not a special case for input or screenshots: KWin composites the\nwindow and the compositor-level injection reaches the sandbox. It does matter for\nidentity and accessibility:\n\n* `cu_windows` reports `flatpakAppId` for sandboxed windows.\n* A flatpak app's accessibility tree is published by its sandbox's\n  `xdg-dbus-proxy`, so AT-SPI reports the proxy's pid; `cu_a11y_windows` shows\n  both `proxyPid` and `flatpakAppId` so the two views line up.\n* Launch with `cu_launch { appId }`, which waits for the window belonging to that\n  app's cgroup scope.\n* If a flatpak app shows no widget tree, check `cu_flatpak { appId }`: the\n  sandbox may lack `org.a11y.Bus`, or toolkit accessibility may be off\n  (the accessibility tools turn it on, but the app may need a restart).\n\n## Traps\n\n* **Locked session.** `cu_status` reports it. Screenshots show the lock screen\n  and input lands on it; unlock before driving anything.\n* **Blank frames.** A uniform single-colour screenshot means the display is\n  powered off, the compositor is not rendering, or the session is locked \u2014 the\n  result says which when it can. Synthetic input usually wakes the display.\n* **US-QWERTY typing.** `cu_keyboard` types US-QWERTY keycodes. For other\n  characters use `unicode: true`, which pastes via the clipboard and restores it.\n* **Terminals.** The clipboard path refuses to paste into a terminal whose paste\n  chord is unknown, because a wrong chord sends `^V` to the shell.\n* **No tree.** Wine, Flutter, and some Electron apps publish nothing usable;\n  fall back to screenshot plus coordinates.\n";
+/** The skill body: terse loop for agents. */
+export declare const SKILL_CONTENT = "# Plasma computer use\n\nDrive KDE Plasma 6 Wayland: windows, screenshots, pointer, keyboard, a11y, flatpak.\n\n## Loop\n\n1. `cu_status`: check KWin, input, screenshots, a11y, lock. Once at start; again after failure. Each capability fails alone.\n2. `cu_windows`: get window id + geometry.\n3. `cu_window` `action: \"activate\"`: focus. Input hits focused window only.\n4. Read text first. `cu_a11y_windows` says if app has tree. Read with `cu_a11y_find` (`query`, `app`, `states`) or `cu_a11y_tree` (`app`, `role`, `maxElements`). JSON gives names, roles, states, values, text. Element `text` cut at 200 chars. Long doc/editor: screenshot. Use `cu_screenshot` + `read_image` when no tree, visual content (canvas, game, page, map), or empty tree.\n5. Act: `cu_a11y_invoke` for named control; else `cu_mouse`/`cu_keyboard` at coords.\n6. Verify with same observation. Never assume click worked.\n\n## Wait\n\nWait inside tool. `cu_windows`/`cu_screenshot` take `waitFor` (substring of app id, caption, resource name) and `waitMs` (budget, default 15 s). Returns when window appears. `cu_launch` waits for its window.\n\nPoll only what no tool waits for. Bounded cheap poll, 1 s cycle. No long sleep.\n\n## Speed\n\n* `cu_batch`: look, hold key, sleep, click, screenshot in one call. Held key acts across model turns; batch releases on time.\n* Hold, not latch. `cu_keyboard` `hold` releases itself. `down` lease = `leaseMs` (default 1 s). Never rely on `up`.\n* Wait in tool, not loop.\n* Verify once: end batch with one screenshot.\n* Small images: JPEG default (4 ms vs 70 ms PNG). `format: \"png\"` only for exact pixels. `maxEdge` shrinks. Prefer `cu_a11y_invoke` over pixel hunt.\n* Remote frames: remote bridge fetches frame and returns local path; `read_image` works. Batch screenshots same.\n* ScreenShot2 needs auth (`tools/authorize-screenshot.sh`). `cu_status` shows backend. Spectacle ~560 ms/frame; ScreenShot2 ~25 ms.\n\n## Coords\n\nGlobal logical pixels: `cu_windows`, `cu_a11y_find`, `cu_mouse`. Screenshot maps to same space; result gives logical origin/size; downscale formula included. Elements with `unavailable` have no trustworthy rect. Do not click.\n\n## Flatpak\n\nInput + screenshots normal: KWin composites; compositor injection reaches sandbox. Identity + a11y differ:\n\n* `cu_windows` gives `flatpakAppId`.\n* Flatpak a11y tree comes via sandbox `xdg-dbus-proxy`; AT-SPI shows proxy pid. `cu_a11y_windows` gives `proxyPid` + `flatpakAppId`.\n* `cu_launch { appId }` waits for window in app cgroup scope.\n* No tree? `cu_flatpak { appId }`: sandbox may lack `org.a11y.Bus`, or a11y off (tools enable it; app may need restart).\n\n## Traps\n\n* Locked: `cu_status` reports. Screenshot = lock screen; input hits it. Unlock first.\n* Blank frame: uniform color = display off, no compositor render, or locked. Result says when it can. Input usually wakes.\n* Typing: `cu_keyboard` = US-QWERTY keycodes. Other chars: `unicode: true` (clipboard paste, restores clipboard).\n* Terminals: paste refuses when chord unknown (wrong chord sends `^V`).\n* No tree: Wine, Flutter, some Electron. Use screenshot + coords.\n";
 export {};

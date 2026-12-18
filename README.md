@@ -284,6 +284,8 @@ matches on the executable path. Point `DSH_CU_PYTHON` at a dedicated interpreter
     toolPrefix: cu_
     enableInput: true                     # false = observation-only surface
     enableSkill: true
+    desktopName: ally                     # remote label shown in tool descriptions and results
+    stillUsingMinutes: 30                 # remote check-in; 0 = off
     env: {}
 ```
 
@@ -325,6 +327,22 @@ JSON frames on stdout with diagnostics on stderr.
 
 The bridge enables the desktop's idle screen-off by default (see
 Configuration), so the remote display goes dark while nobody is using it.
+
+Every remote tool description, tool result and the bundled skill starts with
+the desktop identity:
+
+```
+Remote desktop "ally" (DSH host: agentvm). cu_* = remote; bash/file = agentvm. Do not mix.
+```
+
+`desktopName` sets the label; unset means `Remote desktop`. `cu_status` also
+reports the bridge host's `hostname` in `self.hostname`. A local bridge has no
+banner.
+
+Every remote `cu_*` call arms a one-shot timer for that agent session. A fresh
+call resets it. After `stillUsingMinutes` (default 30) without another call,
+the same session gets a short prompt asking whether it still needs the remote
+desktop. `0` disables the check-in. A local bridge never arms it.
 
 ### tailcat
 

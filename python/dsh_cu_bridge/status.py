@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,7 @@ def _distro() -> str | None:
 def _self_report() -> dict[str, Any]:
     """Identity of this bridge process, including the cgroup that names its scope."""
     return {
+        "hostname": socket.gethostname(),
         "pid": os.getpid(),
         "executable": os.path.realpath("/proc/self/exe") if Path("/proc/self/exe").exists() else None,
         "cgroup": flatpak.cgroup_scope(os.getpid()),
