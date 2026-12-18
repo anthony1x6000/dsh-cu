@@ -72,6 +72,11 @@ assert.equal(resolveConfig({ stillUsingMinutes: 0 }).stillUsingMinutes, 0, '0 di
 assert.equal(resolveConfig({ stillUsingMinutes: 45 }).stillUsingMinutes, 45)
 assert.equal(defaults.desktopName, undefined)
 assert.equal(resolveConfig({ desktopName: '  ally  ' }).desktopName, 'ally')
+assert.throws(
+  () => resolveConfig({ desktopName: 'not a machine' }),
+  /desktopName must match \[A-Za-z0-9_-\]+/,
+  'the desktop name becomes a tool suffix and a filename suffix, so it must be path- and name-safe',
+)
 
 // An empty string means "not configured", not "use the empty path".
 assert.equal(resolveConfig({ scriptDir: '   ' }).scriptDir, undefined)
@@ -165,8 +170,12 @@ assert.equal(listDefinition.isConcurrencySafe({}), true)
 
 // Remote tools name the remote desktop and the DSH host on every description
 // and result, so an agent cannot mistake the remote desktop for its own host.
-const remoteBanner = 'Remote desktop "ally" (DSH host: agentvm). cu_* = remote; bash/file = agentvm. Do not mix.'
+const remoteBanner = 'Remote desktop "ally" — NOT this machine; bash/file = agentvm. cu_*_ally drive that desktop only. Do not mix.'
 assert.equal(remoteDesktopBanner({ host: 'agentvm', name: 'ally' }), remoteBanner)
+assert.equal(
+  remoteDesktopBanner({ host: 'agentvm', name: 'ally' }, 'desk_'),
+  'Remote desktop "ally" — NOT this machine; bash/file = agentvm. desk_*_ally drive that desktop only. Do not mix.',
+)
 assert.equal(remoteDesktopInfo(resolveConfig({}), 'agentvm'), undefined, 'a local bridge has no remote identity')
 assert.deepEqual(
   remoteDesktopInfo(resolveConfig({ bridgeCommand: ['tailcat', 'tcABC'], desktopName: 'ally' }), 'agentvm'),
@@ -181,11 +190,53 @@ assert.deepEqual(
     undefined,
     { remoteDesktop: { host: 'agentvm', name: 'ally' } },
   ) as {
+    name: string
     description: string
+    parameters: { properties: Record<string, { description?: string }> }
     output: { render(args: unknown, value: unknown): Array<{ type: string, text: string }> }
   }
+  assert.equal(named.name, 'cu_status_ally', 'a remote desktop name suffixes the tool name')
   assert.ok(named.description.startsWith(`${remoteBanner}\n\n`), 'remote tool descriptions carry the banner')
   assert.ok(named.output.render({}, { ok: true })[0].text.startsWith(`${remoteBanner}\n\n`), 'remote results carry the banner')
+
+  const namedWindow = buildDefinition(
+    TOOL_SPECS.find((spec) => spec.suffix === 'window')!,
+    { request: async () => ({ ok: true }) } as unknown as BridgeClient,
+    'cu_',
+    20_000,
+    undefined,
+    { remoteDesktop: { host: 'agentvm', name: 'ally' } },
+  ) as { name: string, parameters: { properties: Record<string, { description?: string }> } }
+  assert.equal(namedWindow.name, 'cu_window_ally')
+  assert.match(namedWindow.parameters.properties.windowId?.description ?? '', /cu_windows_ally/)
+  assert.doesNotMatch(namedWindow.parameters.properties.windowId?.description ?? '', /\bcu_windows\b/)
+
+  // An explicit desktop save path carries the machine suffix too, so a fetched
+  // copy and its desktop original cannot collide with another desktop's frame.
+  const namedScratch = mkdtempSync(join(tmpdir(), 'dsh-cu-named-'))
+  const sent: Array<{ op: string, payload: Record<string, unknown> }> = []
+  const namedShot = buildDefinition(
+    TOOL_SPECS.find((spec) => spec.suffix === 'screenshot')!,
+    { request: async (op: string, payload: Record<string, unknown>) => { sent.push({ op, payload }); return { path: '/desk/shot_ally.jpg', inlineData: '', mediaType: 'image/jpeg' } } } as unknown as BridgeClient,
+    'cu_',
+    20_000,
+    { fetch: true, directory: namedScratch },
+    { remoteDesktop: { host: 'agentvm', name: 'ally' } },
+  ) as { name: string, execute(args: Record<string, unknown>, exec: { signal: AbortSignal }): Promise<unknown> }
+  assert.equal(namedShot.name, 'cu_screenshot_ally')
+  await namedShot.execute({ target: 'window', saveTo: '/desk/shot.jpg' }, { signal: new AbortController().signal })
+  assert.equal(sent[0].payload.saveTo, '/desk/shot_ally.jpg', 'a remote desktop save path ends in _ally')
+  assert.equal(sent[0].payload.inline, true)
+  const dirSend = buildDefinition(
+    TOOL_SPECS.find((spec) => spec.suffix === 'screenshot')!,
+    { request: async (op: string, payload: Record<string, unknown>) => { sent.push({ op, payload }); return { path: '/desk/shot_ally.jpg', inlineData: '', mediaType: 'image/jpeg' } } } as unknown as BridgeClient,
+    'cu_',
+    20_000,
+    { fetch: true, directory: namedScratch },
+    { remoteDesktop: { host: 'agentvm', name: 'ally' } },
+  ) as { execute(args: Record<string, unknown>, exec: { signal: AbortSignal }): Promise<unknown> }
+  await dirSend.execute({ target: 'window', saveTo: '/desk/shots/' }, { signal: new AbortController().signal })
+  assert.equal(sent[1].payload.saveTo, '/desk/shots/', 'a directory destination is left alone')
 }
 
 // Every remote tool call arms the agent's check-in, even if the bridge call
@@ -411,19 +462,41 @@ const labelledTeardown: unknown = await apply(labelled.ctx, {
   desktopName: 'ally',
   enableSkill: true,
 })
-const bannerStart = 'Remote desktop "ally" (DSH host: '
+const bannerStart = 'Remote desktop "ally" — NOT this machine; '
 assert.ok(labelled.registered.every((tool) => tool.description.startsWith(bannerStart)))
-assert.ok(labelled.registered.every((tool) => tool.description.includes('cu_* = remote; bash/file = ')))
+assert.ok(labelled.registered.every((tool) => tool.description.includes('bash/file = ')))
+assert.ok(labelled.registered.every((tool) => tool.name.endsWith('_ally')), 'every remote tool carries the machine suffix')
+const labelledShot = labelled.registered.find((tool) => tool.name === 'cu_screenshot_ally')
+assert.ok(labelledShot !== undefined, 'the screenshot tool for a named remote desktop is cu_screenshot_ally')
+assert.match(labelledShot.description, /cu_mouse_ally/)
+assert.doesNotMatch(labelledShot.description, /\bcu_mouse\b/, 'a named remote tool must not point at an unsuffixed name')
 const labelledSkill = labelled.skills.find((skill) => skill.name === 'plasma-computer-use')
 assert.ok(labelledSkill !== undefined)
 assert.ok(labelledSkill.description.startsWith(bannerStart))
 assert.ok(labelledSkill.content.startsWith(bannerStart))
 assert.match(labelledSkill.whenToUse, /not the local DSH host/)
+assert.match(labelledSkill.content, /`cu_status_ally`/, 'the skill must name the suffixed remote tools')
+assert.doesNotMatch(labelledSkill.content, /\bcu_status\b/, 'the skill must not name unsuffixed remote tools')
+assert.doesNotMatch(labelledSkill.description, /\bcu_ tools\b/)
 assert.ok(
   full.registered.every((tool) => !tool.description.startsWith(bannerStart)),
   'a local bridge keeps its old descriptions',
 )
-await (labelledTeardown as () => Promise<void>)()
+await (labelledTeardown as () => Promise<void>)
+
+// A remote bridge without a desktopName keeps the plain cu_* tool names; there
+// is no machine name to append.
+{
+  const unnamed = fakeContext()
+  const unnamedTeardown: unknown = await apply(unnamed.ctx, {
+    bridgeCommand: ['tailcat', 'tcABC'],
+    enableSkill: false,
+  })
+  assert.ok(unnamed.registered.some((tool) => tool.name === 'cu_screenshot'))
+  assert.ok(unnamed.registered.every((tool) => !tool.name.endsWith('_ally')))
+  assert.ok(unnamed.registered.every((tool) => tool.description.includes('bash/file = ')))
+  await (unnamedTeardown as () => void)()
+}
 
 // --- bridge protocol against a fake launcher ---------------------------------
 
@@ -531,14 +604,15 @@ const remoteShots = join(scratch, 'remote-screenshots')
 const remoteContext = fakeContext()
 const remoteTeardown: unknown = await apply(remoteContext.ctx, {
   bridgeCommand: [process.execPath, fakeLauncher],
+  desktopName: 'ally',
   screenshotDir: remoteShots,
   requestTimeoutMs: 3_000,
   enableSkill: false,
 })
-const remoteShot = remoteContext.registered.find((tool) => tool.name === 'cu_screenshot') as unknown as ScreenshotTool
+const remoteShot = remoteContext.registered.find((tool) => tool.name === 'cu_screenshot_ally') as unknown as ScreenshotTool
 const remoteResult = await remoteShot.execute({ target: 'workspace' }, { signal })
 const remoteLocalPath = remoteResult.path as string
-assert.ok(remoteLocalPath.startsWith(remoteShots), 'the fetched frame must land under the local screenshotDir')
+assert.equal(remoteLocalPath, join(remoteShots, 'desk_ally.jpg'), 'a fetched screenshot name carries the remote machine suffix')
 assert.equal(readFileSync(remoteLocalPath, 'utf8'), 'remote-jpeg', 'the fetched bytes must be the bridge bytes')
 assert.equal(remoteResult.inlineData, undefined, 'the base64 wire field must not reach the model')
 assert.equal(remoteResult.remotePath, '/remote/desk.jpg', 'the desktop path stays available for diagnostics')
@@ -546,11 +620,11 @@ assert.match(renderScreenshot(remoteResult), /over the remote bridge/, 'the mode
 
 // A screenshot inside cu_batch takes the same route: steps get inline:true and
 // each returned frame is written locally before the batch result is rendered.
-const remoteBatch = remoteContext.registered.find((tool) => tool.name === 'cu_batch') as unknown as ScreenshotTool
+const remoteBatch = remoteContext.registered.find((tool) => tool.name === 'cu_batch_ally') as unknown as ScreenshotTool
 const batchResult = await remoteBatch.execute({ steps: [{ op: 'screenshot', args: {} }] }, { signal })
 const batchEntries = (batchResult as { results: Array<{ result: Record<string, unknown> }> }).results
 const batchLocalPath = batchEntries[0].result.path as string
-assert.ok(batchLocalPath.startsWith(remoteShots), 'a batched frame must also be saved locally')
+assert.equal(batchLocalPath, join(remoteShots, 'batch_ally.jpg'), 'a batched frame carries the remote machine suffix too')
 assert.equal(readFileSync(batchLocalPath, 'utf8'), 'batch-jpeg')
 assert.equal(batchEntries[0].result.inlineData, undefined)
 await (remoteTeardown as () => Promise<void>)()
@@ -576,15 +650,17 @@ const remoteState = join(scratch, 'remote-state')
 const stateContext = fakeContext()
 const stateTeardown: unknown = await apply(stateContext.ctx, {
   bridgeCommand: [process.execPath, fakeLauncher],
+  desktopName: 'ally',
   stateDir: remoteState,
   requestTimeoutMs: 3_000,
   enableSkill: false,
 })
-const stateShot = stateContext.registered.find((tool) => tool.name === 'cu_screenshot') as unknown as ScreenshotTool
+const stateShot = stateContext.registered.find((tool) => tool.name === 'cu_screenshot_ally') as unknown as ScreenshotTool
 const stateResult = await stateShot.execute({ target: 'workspace' }, { signal })
-assert.ok(
-  (stateResult.path as string).startsWith(join(remoteState, 'screenshots')),
-  'fetched screenshots default to stateDir/screenshots',
+assert.equal(
+  stateResult.path,
+  join(remoteState, 'screenshots', 'desk_ally.jpg'),
+  'fetched screenshots default to stateDir/screenshots with the remote machine suffix',
 )
 await (stateTeardown as () => Promise<void>)()
 

@@ -284,7 +284,7 @@ matches on the executable path. Point `DSH_CU_PYTHON` at a dedicated interpreter
     toolPrefix: cu_
     enableInput: true                     # false = observation-only surface
     enableSkill: true
-    desktopName: ally                     # remote label shown in tool descriptions and results
+    desktopName: ally                     # remote machine; suffixes tools and screenshot names
     stillUsingMinutes: 30                 # remote check-in; 0 = off
     env: {}
 ```
@@ -328,18 +328,26 @@ JSON frames on stdout with diagnostics on stderr.
 The bridge enables the desktop's idle screen-off by default (see
 Configuration), so the remote display goes dark while nobody is using it.
 
+**A named remote desktop renames its tools.** With `desktopName: ally`, the
+tools are `cu_status_ally`, `cu_windows_ally`, `cu_screenshot_ally`,
+`cu_mouse_ally`, `cu_keyboard_ally`, and so on — plus the suffix on every tool
+name, parameter description, skill body and result, so an agent cannot mistake
+the remote desktop for the local DSH host. Fetched screenshots get the same
+suffix in their local filename (`shot_ally.jpg`, `dsh-cu-workspace_ally.jpg`),
+and an explicit `saveTo` file gets `_ally` before its extension. Unset
+`desktopName` keeps the plain `cu_*` names.
+
 Every remote tool description, tool result and the bundled skill starts with
 the desktop identity:
 
 ```
-Remote desktop "ally" (DSH host: agentvm). cu_* = remote; bash/file = agentvm. Do not mix.
+Remote desktop "ally" — NOT this machine; bash/file = agentvm. cu_*_ally drive that desktop only. Do not mix.
 ```
 
-`desktopName` sets the label; unset means `Remote desktop`. `cu_status` also
-reports the bridge host's `hostname` in `self.hostname`. A local bridge has no
-banner.
+`cu_status_ally` also reports the bridge host's `hostname` in `self.hostname`.
+A local bridge has no banner and no suffix.
 
-Every remote `cu_*` call arms a one-shot timer for that agent session. A fresh
+Every remote `cu_*_<desktopName>` call arms a one-shot timer for that agent session. A fresh
 call resets it. After `stillUsingMinutes` (default 30) without another call,
 the same session gets a short prompt asking whether it still needs the remote
 desktop. `0` disables the check-in. A local bridge never arms it.
@@ -387,9 +395,11 @@ the DSH host and returns that local path. `read_image` works with no shared
 filesystem, and the base64 wire field never reaches the model. The DSH-side
 `screenshotDir` (or `DSH_CU_SCREENSHOT_DIR`) is the destination; without either,
 fetched frames go to `stateDir/screenshots`, then the OS temporary directory.
-The bridge's own temporary copy is still governed by `DSH_CU_SCREENSHOT_DIR` in
-the desktop command's environment. Screenshot steps inside `cu_batch` are
-transferred the same way. Window geometry, accessibility results and coordinate
+With `desktopName` set, the local filename carries `_<desktopName>` (for
+example `r6-before_ally.jpg`) and an explicit `saveTo` file gets the suffix
+before its extension on the desktop. The bridge's own temporary copy is still
+governed by `DSH_CU_SCREENSHOT_DIR` in the desktop command's environment.
+Screenshot steps inside `cu_batch_ally` are transferred the same way. Window geometry, accessibility results and coordinate
 data need no transfer.
 
 ### SSH
