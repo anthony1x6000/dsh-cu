@@ -814,6 +814,23 @@ export class RemoteTailcatExpiryReminder {
 }
 
 /**
+ * Read an optional timer hook from the context without assuming the property
+ * exists. Cordis proxies throw on undeclared property access, and this plugin
+ * injects only `tools`; a missing or guarded hook falls back to default timers.
+ * @param ctx - plugin context.
+ * @param property - `schedule` or `clearSchedule`.
+ * @returns the hook, or undefined when the host does not expose it.
+ */
+function timerHook<K extends 'schedule' | 'clearSchedule'>(ctx: PluginContext, property: K): PluginContext[K] {
+  try {
+    const value = ctx[property]
+    return typeof value === 'function' ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Build the Tailcat expiry reminder for a remote bridge and its context hooks.
  * @param ctx - plugin context (clock, scheduler, delivery services).
  * @param config - resolved configuration.
@@ -826,8 +843,8 @@ export function createTailcatExpiryReminder(
   desktop: RemoteDesktop | undefined,
 ): RemoteTailcatExpiryReminder | undefined {
   if (desktop === undefined) return undefined
-  const schedule = ctx.schedule
-  const clearSchedule = ctx.clearSchedule
+  const schedule = timerHook(ctx, 'schedule')
+  const clearSchedule = timerHook(ctx, 'clearSchedule')
   return new RemoteTailcatExpiryReminder({
     maxRuntimeSec: config.tailcatSessionMaxRuntimeSec,
     warningLeadSec: config.tailcatWarningLeadSec,
