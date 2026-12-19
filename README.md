@@ -287,6 +287,8 @@ matches on the executable path. Point `DSH_CU_PYTHON` at a dedicated interpreter
     desktopName: remote_access            # generic remote label; suffixes tools and screenshot names
     machineName: ally                     # actual machine behind the bridge; shown in payloads
     stillUsingMinutes: 30                 # remote check-in; 0 = off
+    tailcatSessionMaxRuntimeSec: 86400    # remote Tailcat lifetime, default 24h
+    tailcatWarningLeadSec: 3600           # renewal reminder lead, default 1h
     env: {}
 ```
 
@@ -359,6 +361,40 @@ Every remote `cu_*_<desktopName>` call arms a one-shot timer for that agent sess
 call resets it. After `stillUsingMinutes` (default 30) without another call,
 the same session gets a short prompt asking whether it still needs the remote
 desktop. `0` disables the check-in. A local bridge never arms it.
+
+**First use teaches the remote operating model.** The first remote tool call
+from a given agent thread queues one guidance message into that thread's inbox
+(or the session controller / subagent runtime when the thread has no inbox),
+before the bridge call runs. It covers:
+
+- Authentication is through Tailscale; Tailcat is the persistent SSH route to
+  the remote desktop and expires in `tailcatSessionMaxRuntimeSec` (default 24
+  hours), persisting across turns while the session stays active.
+- If the machine has no saved username, ask the user which username to log in
+  as and save it for that machine.
+- On a Tailscale SSH check, the primary goal is to return the exact
+  `https://login.tailscale.com/a/...` authentication link to the user, wait for
+  approval, and retry. Never probe SSH, LAN, or Tailscale directly and do not
+  give up.
+- Remote desktop tools are not this machine: do not mix them with local `cu_*`
+  tools or bash/file tools; use `cu_*_<desktopName>` (or `cu_*<suffix>`) for
+  the remote desktop only, and use tool calls rather than shell commands.
+
+The guide is delivered once per agent thread, including when the first bridge
+call fails, and is not repeated on later calls. A local bridge (no
+`bridgeCommand`) gets no guide, no expiry reminder, and keeps its original
+behaviour.
+
+**Tailcat expiry reminder.** The first remote use arms one session-wide timer
+that fires `tailcatWarningLeadSec` (default one hour) before
+`tailcatSessionMaxRuntimeSec` (default 24 hours) elapse. At that point every
+agent that used the remote desktop is asked whether to renew its Tailcat
+session. When the deployment exposes `dshRemote` or a registered `rw_tailcat`
+tool, the prompt points at `rw_tailcat(action="renew", seconds=...)`; otherwise
+it says to renew the Tailcat connection in `dsh-remote`, or ask the user. The
+reminder is one-shot and is cancelled when the plugin unloads. Both
+`tailcatSessionMaxRuntimeSec` and `tailcatWarningLeadSec` can be configured;
+a reminder whose lead exceeds the lifetime fires immediately.
 
 ### tailcat
 

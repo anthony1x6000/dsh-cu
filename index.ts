@@ -69,6 +69,12 @@ export const DEFAULT_SCREENSHOT_MAX_EDGE = 0
 /** Default minutes before a remote-desktop agent is asked whether it still needs the desktop. */
 export const DEFAULT_STILL_USING_MINUTES = 30
 
+/** Default Tailcat session lifetime (24 hours). */
+export const DEFAULT_TAILCAT_SESSION_MAX_RUNTIME_SEC = 86_400
+
+/** Default lead time before Tailcat expiry for the renewal reminder (1 hour). */
+export const DEFAULT_TAILCAT_WARNING_LEAD_SEC = 3_600
+
 /** How long a disposed bridge gets to exit on its own before it is killed (ms). */
 export const DISPOSE_GRACE_MS = 2_000
 
@@ -139,6 +145,17 @@ export interface Config {
    * `bridgeCommand` (remote) deployment arms the timer.
    */
   stillUsingMinutes?: number
+  /**
+   * Lifetime of the remote Tailcat session in seconds. Default 86400 (24 hours).
+   * Around one hour before this lifetime ends, agents that used the remote
+   * desktop are asked whether to renew. Ignored for a local bridge.
+   */
+  tailcatSessionMaxRuntimeSec?: number
+  /**
+   * Seconds before the Tailcat lifetime ends when the renewal reminder fires.
+   * Default 3600 (one hour). 0 fires at expiry. Ignored for a local bridge.
+   */
+  tailcatWarningLeadSec?: number
   /** Extra environment variables for the bridge, merged last. */
   env?: Record<string, string>
 }
@@ -147,8 +164,14 @@ export interface Config {
 export interface PluginContext {
   tools: {
     register(definition: unknown): () => void
+    /** Optional registry lookup, used to detect a mounted `rw_tailcat` tool. */
+    get?(name: string): unknown
   }
   get?(service: string): unknown
+  /** Injectable one-shot scheduler; defaults to ref'd `setTimeout`. */
+  schedule?(callback: () => void, ms: number): unknown
+  /** Cancel a handle returned by `schedule`. */
+  clearSchedule?(handle: unknown): void
   logger?: {
     info(message: string, ...rest: unknown[]): void
     warn(message: string, ...rest: unknown[]): void
@@ -173,6 +196,8 @@ export interface ResolvedConfig {
   desktopName: string | undefined
   machineName: string | undefined
   stillUsingMinutes: number
+  tailcatSessionMaxRuntimeSec: number
+  tailcatWarningLeadSec: number
   env: Record<string, string>
 }
 
@@ -296,6 +321,16 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
     desktopName,
     machineName,
     stillUsingMinutes: nonNegativeNumber(config.stillUsingMinutes, DEFAULT_STILL_USING_MINUTES, 'stillUsingMinutes'),
+    tailcatSessionMaxRuntimeSec: positiveInt(
+      config.tailcatSessionMaxRuntimeSec,
+      DEFAULT_TAILCAT_SESSION_MAX_RUNTIME_SEC,
+      'tailcatSessionMaxRuntimeSec',
+    ),
+    tailcatWarningLeadSec: nonNegativeNumber(
+      config.tailcatWarningLeadSec,
+      DEFAULT_TAILCAT_WARNING_LEAD_SEC,
+      'tailcatWarningLeadSec',
+    ),
     env,
   }
 }
@@ -440,6 +475,377 @@ function pluginService(ctx: PluginContext, name: string): unknown {
   } catch {
     return undefined
   }
+}
+
+/** Source kind stamped on plugin-authored first-use user messages. */
+const FIRST_USE_SOURCE_KIND = 'cu-first-use'
+
+/**
+ * Build a user message shaped like the harness's `createUserMessage`, using
+ * the `llm` service factory when it is mounted and falling back to a plain
+ * identified message otherwise. Session restore requires a non-empty `id`.
+ * @param ctx - plugin context that may expose `llm`.
+ * @param text - message text.
+ * @param kind - source kind.
+ * @returns the message object.
+ */
+export function createUserMessageLike(ctx: PluginContext, text: string, kind = FIRST_USE_SOURCE_KIND): {
+  id: string
+  role: 'user'
+  content: Array<{ type: 'text', text: string }>
+  source: { kind: string }
+} {
+  const content = [{ type: 'text' as const, text }]
+  const source = { kind }
+  const llm = pluginService(ctx, 'llm')
+  const llmDefault = isRecord(llm) && isRecord(llm.default) ? llm.default : undefined
+  const factory = isRecord(llm) && typeof llm.createUserMessage === 'function'
+    ? llm.createUserMessage as (input: { content: unknown, source: unknown }) => unknown
+    : llmDefault !== undefined && typeof llmDefault.createUserMessage === 'function'
+      ? (llmDefault.createUserMessage as (input: { content: unknown, source: unknown }) => unknown).bind(llmDefault)
+      : undefined
+  if (factory !== undefined) {
+    try {
+      const built = factory({ content, source })
+      if (isRecord(built) && typeof built.id === 'string' && built.id.length > 0) {
+        return {
+          id: built.id,
+          role: 'user',
+          content: Array.isArray(built.content) ? built.content as Array<{ type: 'text', text: string }> : content,
+          source: isRecord(built.source) ? built.source as { kind: string } : source,
+        }
+      }
+    } catch {
+      // Fall through to the identified fallback message.
+    }
+  }
+  return { id: randomUUID(), role: 'user', content, source }
+}
+
+/**
+ * Deliver the first-use guidance as a user message: prepend it to the live
+ * agent inbox when available, otherwise queue it through `deliverReminder`.
+ * Never throws; returns whether any delivery route accepted it.
+ * @param ctx - plugin context.
+ * @param agent - the agent that called the remote tool.
+ * @param message - guidance text.
+ * @returns true when the message was queued or delivered.
+ */
+async function deliverFirstUse(ctx: PluginContext, agent: unknown, message: string): Promise<boolean> {
+  const inbox = isRecord(agent) && isRecord(agent.inbox) ? agent.inbox : undefined
+  if (inbox !== undefined && typeof inbox.prepend === 'function') {
+    try {
+      ;(inbox.prepend as (target: string, msg: unknown) => void)(
+        'next-step',
+        createUserMessageLike(ctx, message),
+      )
+      return true
+    } catch (error) {
+      ctx.logger?.warn?.(
+        `dsh-cu: first-use inbox delivery failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+  const target = reminderTarget(agent)
+  if (target === undefined) return false
+  try {
+    await deliverReminder(ctx, target, message)
+    return true
+  } catch (error) {
+    ctx.logger?.warn?.(
+      `dsh-cu: first-use guidance delivery failed: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return false
+  }
+}
+
+/**
+ * Tracks which agent threads have already received the remote first-use guide.
+ * One guide per thread, even when the first call fails or delivery is missing.
+ */
+export class RemoteFirstUseTracker {
+  private readonly seen = new Set<string>()
+  private readonly anonymous = new WeakMap<object, string>()
+  private nextAnonymous = 1
+
+  private keyFor(agent: unknown): string | undefined {
+    const target = reminderTarget(agent)
+    if (target !== undefined) return target.id
+    if (!isRecord(agent)) return undefined
+    const existing = this.anonymous.get(agent)
+    if (existing !== undefined) return existing
+    const key = `anonymous:${String(this.nextAnonymous++)}`
+    this.anonymous.set(agent, key)
+    return key
+  }
+
+  /** Consume the first use of a key: true only the first time. */
+  firstUse(key: string): boolean {
+    if (key.length === 0 || this.seen.has(key)) return false
+    this.seen.add(key)
+    return true
+  }
+
+  /** True the first time this agent calls a remote tool, false after that. */
+  consume(agent: unknown): boolean {
+    const key = this.keyFor(agent)
+    return key !== undefined && this.firstUse(key)
+  }
+
+  /**
+   * Consume first use for the agent and deliver the guide. Returns true only
+   * when this call was the first for the thread and a route accepted it.
+   */
+  async announceFirstUse(ctx: PluginContext, agent: unknown, message: string): Promise<boolean> {
+    if (!this.consume(agent)) return false
+    return await deliverFirstUse(ctx, agent, message)
+  }
+}
+
+/**
+ * True when the deployment can renew Tailcat through the remote plugin: its
+ * `dshRemote` service is mounted or `rw_tailcat` is a registered tool.
+ * @param ctx - plugin context.
+ * @returns whether `rw_tailcat(action="renew", ...)` is available.
+ */
+export function hasTailcatRenewal(ctx: PluginContext): boolean {
+  const remote = pluginService(ctx, 'dshRemote')
+  if (remote !== undefined && remote !== null) return true
+  try {
+    const registry = ctx.tools
+    const lookup = registry !== undefined ? registry.get : undefined
+    if (lookup !== undefined && lookup.call(registry, 'rw_tailcat') !== undefined) return true
+  } catch {
+    // An older registry has no lookup method, or the tool is not there.
+  }
+  return false
+}
+
+/** Human duration for Tailcat lifetimes and lead times. */
+function durationWords(seconds: number): string {
+  const rounded = Math.max(0, Math.round(seconds))
+  if (rounded >= 3600 && rounded % 3600 === 0) {
+    const hours = rounded / 3600
+    return hours === 1 ? '1 hour' : `${String(hours)} hours`
+  }
+  if (rounded >= 60 && rounded % 60 === 0) {
+    const minutes = rounded / 60
+    return minutes === 1 ? '1 minute' : `${String(minutes)} minutes`
+  }
+  return rounded === 1 ? '1 second' : `${String(rounded)} seconds`
+}
+
+/**
+ * The first-use operating model for a remote desktop bridge. Covers Tailscale
+ * authentication, the Tailcat persistent SSH route and its lifetime, the
+ * username requirement, the Tailscale SSH check link goal, and local/remote
+ * separation.
+ * @param desktop - remote desktop identity.
+ * @param prefix - tool-name prefix.
+ * @param maxRuntimeSec - Tailcat session lifetime in seconds.
+ * @returns the guidance text.
+ */
+export function remoteFirstUseGuidance(
+  desktop: RemoteDesktop,
+  prefix: string = DEFAULT_TOOL_PREFIX,
+  maxRuntimeSec: number = DEFAULT_TAILCAT_SESSION_MAX_RUNTIME_SEC,
+): string {
+  const tools = desktop.name === undefined ? `${prefix}*` : `${prefix}*_${desktop.name}`
+  const localTools = desktop.name === undefined ? `${prefix}*` : `${prefix}*_<desktopName>`
+  return [
+    remoteDesktopBanner(desktop, prefix),
+    '',
+    'Remote desktop operating model (first use):',
+    `- Authentication is through Tailscale.`,
+    `- Tailcat is the persistent SSH route to this remote desktop.`,
+    `- Tailcat expires in ${durationWords(maxRuntimeSec)} and persists across turns while this session stays active.`,
+    `- If the machine has no saved username (for example a newly added machine), ask the user what username to log in as and save it for that machine.`,
+    `- Once a username exists, your PRIMARY GOAL on a Tailscale SSH check is to return the exact https://login.tailscale.com/a/... authentication link to the user, wait for approval, and retry. Never probe SSH, LAN, or Tailscale directly and do not give up.`,
+    `- Remote desktop tools are NOT this machine. Do not mix them with local ${prefix}* tools or bash/file tools; use ${tools} for the remote desktop only (parameterized tools are named ${localTools}).`,
+    `- Use tool calls, not shell commands.`,
+  ].join('\n')
+}
+
+/**
+ * Text of the renewal reminder delivered around one hour before a remote
+ * Tailcat session expires.
+ * @param options - desktop label, lead time, and whether rw_tailcat is available.
+ * @returns the reminder text.
+ */
+export function tailcatRenewalMessage(options: {
+  desktopLabel: string
+  warningLeadSec?: number
+  canRenew?: boolean
+}): string {
+  const leadSec = options.warningLeadSec ?? DEFAULT_TAILCAT_WARNING_LEAD_SEC
+  const lead = leadSec === 3600 ? 'an hour' : durationWords(leadSec)
+  const renew = options.canRenew === false
+    ? 'If yes, renew the tailcat connection in dsh-remote, or ask the user to renew it.'
+    : 'If yes, call rw_tailcat(action="renew", seconds=...) with any desired seconds (for example 86400 for 24 hours).'
+  return `Tailcat session reminder: Tailcat expires in about ${lead} for ${options.desktopLabel}. `
+    + `Do you want to renew it? ${renew} Reply with your choice; do not call remote desktop tools just to answer.`
+}
+
+/** Options for {@link RemoteTailcatExpiryReminder}. */
+export interface RemoteTailcatExpiryReminderOptions {
+  maxRuntimeSec: number
+  warningLeadSec: number
+  desktopLabel: string
+  deliver: (target: ReminderTarget, message: string) => Promise<void> | void
+  schedule?: (callback: () => void, ms: number) => unknown
+  clearSchedule?: (handle: unknown) => void
+  canRenew?: boolean | (() => boolean)
+  onError?: (error: unknown) => void
+}
+
+const DEFAULT_EXPIRY_TIMERS = {
+  schedule(callback: () => void, ms: number): unknown {
+    const handle = setTimeout(callback, ms)
+    handle.unref?.()
+    return handle
+  },
+  clearSchedule(handle: unknown): void {
+    clearTimeout(handle as ReturnType<typeof setTimeout>)
+  },
+}
+
+/**
+ * One-shot Tailcat expiry reminder for the remote desktop session. Armed by the
+ * first remote use; when it fires (warningLeadSec before maxRuntimeSec) every
+ * agent that used the remote desktop is asked whether to renew.
+ */
+export class RemoteTailcatExpiryReminder {
+  private readonly delayMs: number
+  private readonly warningLeadSec: number
+  private readonly desktopLabel: string
+  private readonly deliver: RemoteTailcatExpiryReminderOptions['deliver']
+  private readonly schedule: (callback: () => void, ms: number) => unknown
+  private readonly clearSchedule: (handle: unknown) => void
+  private readonly canRenew: () => boolean
+  private readonly onError: ((error: unknown) => void) | undefined
+  private readonly holders = new Map<string, ReminderTarget>()
+  private handle: unknown = undefined
+  private token: object | undefined
+  private fired = false
+  private disposed = false
+
+  constructor(options: RemoteTailcatExpiryReminderOptions) {
+    if (!Number.isFinite(options.maxRuntimeSec) || options.maxRuntimeSec <= 0) {
+      throw new Error('dsh-cu: tailcat session lifetime must be positive')
+    }
+    this.warningLeadSec = options.warningLeadSec
+    const leadMs = Math.max(0, options.warningLeadSec) * 1000
+    this.delayMs = Math.max(0, options.maxRuntimeSec * 1000 - leadMs)
+    this.desktopLabel = options.desktopLabel
+    this.deliver = options.deliver
+    this.schedule = options.schedule ?? DEFAULT_EXPIRY_TIMERS.schedule
+    this.clearSchedule = options.clearSchedule ?? DEFAULT_EXPIRY_TIMERS.clearSchedule
+    const canRenew = options.canRenew
+    this.canRenew = typeof canRenew === 'function' ? canRenew : () => canRenew !== false
+    this.onError = options.onError
+  }
+
+  /** Register an agent that used the remote desktop; arms the timer once. */
+  use(agent: unknown): void {
+    if (this.disposed) return
+    const target = reminderTarget(agent)
+    if (target === undefined) return
+    if (!this.holders.has(target.id)) {
+      this.holders.set(target.id, target)
+      // An agent's header route is fixed at first use.
+    }
+    if (this.fired || this.token !== undefined) return
+    const token = {}
+    this.token = token
+    let handle: unknown
+    try {
+      handle = this.schedule(() => {
+        if (this.token !== token) return
+        this.token = undefined
+        this.handle = undefined
+        this.fire()
+      }, this.delayMs)
+    } catch (error) {
+      if (this.token === token) this.token = undefined
+      this.onError?.(error)
+      return
+    }
+    if (this.token === token) this.handle = handle
+  }
+
+  private fire(): void {
+    if (this.disposed || this.fired) return
+    this.fired = true
+    const targets = [...this.holders.values()]
+    const message = tailcatRenewalMessage({
+      desktopLabel: this.desktopLabel,
+      warningLeadSec: this.warningLeadSec,
+      canRenew: this.safeCanRenew(),
+    })
+    for (const target of targets) {
+      try {
+        const result = this.deliver(target, message)
+        if (result !== undefined) {
+          void Promise.resolve(result).catch((error) => this.onError?.(error))
+        }
+      } catch (error) {
+        this.onError?.(error)
+      }
+    }
+  }
+
+  private safeCanRenew(): boolean {
+    try {
+      return this.canRenew()
+    } catch {
+      return false
+    }
+  }
+
+  /** Cancel the pending reminder and forget the holders. */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    if (this.handle !== undefined) this.clearSchedule(this.handle)
+    this.handle = undefined
+    this.token = undefined
+    this.holders.clear()
+  }
+}
+
+/**
+ * Build the Tailcat expiry reminder for a remote bridge and its context hooks.
+ * @param ctx - plugin context (clock, scheduler, delivery services).
+ * @param config - resolved configuration.
+ * @param desktop - derived remote identity.
+ * @returns the reminder, or undefined for a local bridge.
+ */
+export function createTailcatExpiryReminder(
+  ctx: PluginContext,
+  config: ResolvedConfig,
+  desktop: RemoteDesktop | undefined,
+): RemoteTailcatExpiryReminder | undefined {
+  if (desktop === undefined) return undefined
+  const schedule = ctx.schedule
+  const clearSchedule = ctx.clearSchedule
+  return new RemoteTailcatExpiryReminder({
+    maxRuntimeSec: config.tailcatSessionMaxRuntimeSec,
+    warningLeadSec: config.tailcatWarningLeadSec,
+    desktopLabel: remoteDesktopLabel(desktop),
+    canRenew: () => hasTailcatRenewal(ctx),
+    schedule: schedule === undefined
+      ? DEFAULT_EXPIRY_TIMERS.schedule
+      : (callback, ms) => schedule(callback, ms),
+    clearSchedule: clearSchedule === undefined
+      ? DEFAULT_EXPIRY_TIMERS.clearSchedule
+      : (handle) => clearSchedule(handle),
+    deliver: (target, message) => deliverReminder(ctx, target, message),
+    onError: (error) => {
+      ctx.logger?.warn?.(
+        `dsh-cu: Tailcat expiry reminder failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    },
+  })
 }
 
 /**
@@ -1623,7 +2029,7 @@ function suffixRemoteSaveTo(spec: ToolSpec, payload: Record<string, unknown>, su
  * @param prefix - tool-name prefix.
  * @param launchTimeoutMs - budget for the launching tool.
  * @param transfer - remote screenshot transfer settings; omitted for a local bridge.
- * @param hooks - remote identity and per-call callback.
+ * @param hooks - remote identity, per-call callback, and optional first-use guide.
  * @returns the definition to register.
  */
 export function buildDefinition(
@@ -1632,7 +2038,11 @@ export function buildDefinition(
   prefix: string,
   launchTimeoutMs: number,
   transfer?: ScreenshotTransfer,
-  hooks?: { onUse?: (agent: unknown) => void, remoteDesktop?: RemoteDesktop },
+  hooks?: {
+    onUse?: (agent: unknown) => void
+    onFirstUse?: (agent: unknown) => void
+    remoteDesktop?: RemoteDesktop
+  },
 ): unknown {
   const timeoutMs = spec.suffix === 'launch' ? launchTimeoutMs : spec.timeoutMs
   const remoteDesktop = hooks?.remoteDesktop
@@ -1657,6 +2067,9 @@ export function buildDefinition(
     isConcurrencySafe: () => spec.concurrencySafe,
     async execute(args: Record<string, unknown>, exec: { signal: AbortSignal, agent?: unknown }): Promise<unknown> {
       hooks?.onUse?.(exec.agent)
+      // Delivered before the bridge call so even a failing first call teaches
+      // the remote operating model.
+      hooks?.onFirstUse?.(exec.agent)
       const base = spec.toPayload === undefined ? defined(args) : spec.toPayload(defined(args))
       if (transfer?.fetch === true) {
         const payload = requestScreenshotBytes(spec, suffixRemoteSaveTo(spec, base, suffix))
@@ -1698,7 +2111,21 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<()
     ? undefined
     : { fetch: true, directory: transferredScreenshotDir(resolved) }
   const reminder = createRemoteUseReminder(ctx, resolved, remoteDesktop)
+  const expiry = createTailcatExpiryReminder(ctx, resolved, remoteDesktop)
+  const firstUse = remoteDesktop === undefined ? undefined : new RemoteFirstUseTracker()
+  const firstUseGuidance = remoteDesktop === undefined
+    ? undefined
+    : remoteFirstUseGuidance(remoteDesktop, resolved.toolPrefix, resolved.tailcatSessionMaxRuntimeSec)
   const disposers: Array<() => void> = []
+  let onFirstUse: ((agent: unknown) => void) | undefined
+  if (firstUse !== undefined && firstUseGuidance !== undefined) {
+    const tracker = firstUse
+    const guidance = firstUseGuidance
+    onFirstUse = (agent: unknown) => {
+      if (!tracker.consume(agent)) return
+      void deliverFirstUse(ctx, agent, guidance)
+    }
+  }
 
   const validator = await loadHarnessValidator()
   if (validator?.assertSupportedJsonSchema === undefined) {
@@ -1718,7 +2145,11 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<()
     if (spec.mutating === true && !resolved.enableInput) continue
     const definition = buildDefinition(spec, client, resolved.toolPrefix, resolved.launchTimeoutMs, transfer, {
       remoteDesktop,
-      onUse: reminder === undefined ? undefined : (agent: unknown) => reminder.arm(reminderTarget(agent)),
+      onUse: (agent: unknown) => {
+        reminder?.arm(reminderTarget(agent))
+        expiry?.use(agent)
+      },
+      onFirstUse,
     })
     disposers.push(ctx.tools.register(definition))
   }
@@ -1738,6 +2169,7 @@ export async function apply(ctx: PluginContext, config: Config = {}): Promise<()
 
   return async () => {
     reminder?.dispose()
+    expiry?.dispose()
     for (const dispose of disposers.splice(0)) dispose()
     await client.dispose()
   }

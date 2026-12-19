@@ -17,15 +17,22 @@ import {
   compileParameters,
   BridgeClient,
   buildDefinition,
+  createUserMessageLike,
   createRemoteUseReminder,
+  DEFAULT_TAILCAT_SESSION_MAX_RUNTIME_SEC,
+  DEFAULT_TAILCAT_WARNING_LEAD_SEC,
   deliverReminder,
   findPackageRoot,
+  hasTailcatRenewal,
   launcherPath,
   LAUNCHER_RELATIVE_PATH,
   name,
+  RemoteFirstUseTracker,
   remoteDesktopBanner,
   remoteDesktopInfo,
   remoteDesktopSkillSuffix,
+  remoteFirstUseGuidance,
+  RemoteTailcatExpiryReminder,
   RemoteUseReminder,
   renderResult,
   renderScreenshot,
@@ -33,10 +40,12 @@ import {
   resolveConfig,
   loadHarnessValidator,
   structuralSchemaProblems,
+  tailcatRenewalMessage,
   TOOL_SPECS,
   schemaFingerprint,
   validateToolSpecs,
   type PluginContext,
+  type ReminderTarget,
 } from './index.ts'
 
 // --- configuration -----------------------------------------------------------
@@ -52,6 +61,10 @@ assert.equal(defaults.requestTimeoutMs, 60_000)
 assert.equal(defaults.launchTimeoutMs, 20_000)
 assert.equal(defaults.stillUsingMinutes, 30)
 assert.equal(defaults.machineName, undefined)
+assert.equal(defaults.tailcatSessionMaxRuntimeSec, DEFAULT_TAILCAT_SESSION_MAX_RUNTIME_SEC)
+assert.equal(defaults.tailcatSessionMaxRuntimeSec, 86_400, 'the Tailcat session defaults to 24 hours')
+assert.equal(defaults.tailcatWarningLeadSec, DEFAULT_TAILCAT_WARNING_LEAD_SEC)
+assert.equal(defaults.tailcatWarningLeadSec, 3_600, 'the renewal reminder defaults to one hour before expiry')
 
 const overridden = resolveConfig({
   python: '/usr/bin/python3.14',
@@ -72,6 +85,21 @@ assert.throws(() => resolveConfig({ stillUsingMinutes: -1 }), /stillUsingMinutes
 assert.throws(() => resolveConfig({ stillUsingMinutes: Number.NaN }), /stillUsingMinutes must be a non-negative number/)
 assert.equal(resolveConfig({ stillUsingMinutes: 0 }).stillUsingMinutes, 0, '0 disables the remote-desktop check-in')
 assert.equal(resolveConfig({ stillUsingMinutes: 45 }).stillUsingMinutes, 45)
+assert.equal(resolveConfig({ tailcatSessionMaxRuntimeSec: 7200 }).tailcatSessionMaxRuntimeSec, 7200)
+assert.equal(resolveConfig({ tailcatWarningLeadSec: 600 }).tailcatWarningLeadSec, 600)
+assert.equal(resolveConfig({ tailcatWarningLeadSec: 0 }).tailcatWarningLeadSec, 0)
+assert.throws(
+  () => resolveConfig({ tailcatSessionMaxRuntimeSec: 0 }),
+  /tailcatSessionMaxRuntimeSec must be a positive number/,
+)
+assert.throws(
+  () => resolveConfig({ tailcatSessionMaxRuntimeSec: Number.NaN }),
+  /tailcatSessionMaxRuntimeSec must be a positive number/,
+)
+assert.throws(
+  () => resolveConfig({ tailcatWarningLeadSec: -1 }),
+  /tailcatWarningLeadSec must be a non-negative number/,
+)
 assert.equal(defaults.desktopName, undefined)
 assert.equal(resolveConfig({ desktopName: '  ally  ' }).desktopName, 'ally')
 assert.throws(
@@ -207,6 +235,98 @@ assert.deepEqual(
 )
 assert.equal(remoteDesktopSkillSuffix({ host: 'agentvm', name: 'remote_access' }), '-remote-access')
 assert.equal(remoteDesktopSkillSuffix({ host: 'agentvm', name: 'Ally_2' }), '-ally-2')
+
+// The remote first-use guide carries the whole operating model so an agent
+// never has to learn Tailscale/Tailcat by probing.
+{
+  const guide = remoteFirstUseGuidance(
+    { host: 'agentvm', name: 'remote_access', machineName: 'ally' },
+    'cu_',
+    DEFAULT_TAILCAT_SESSION_MAX_RUNTIME_SEC,
+  )
+  assert.match(guide, /Authentication is through Tailscale/)
+  assert.match(guide, /Tailcat is the persistent SSH route/)
+  assert.match(guide, /expires in 24 hours/)
+  assert.match(guide, /persists across turns while this session stays active/)
+  assert.match(guide, /no saved username/)
+  assert.match(guide, /ask the user what username to log in as and save it for that machine/)
+  assert.match(guide, /PRIMARY GOAL on a Tailscale SSH check/)
+  assert.match(guide, /return the exact https:\/\/login\.tailscale\.com\/a\/\.\.\. authentication link to the user/)
+  assert.match(guide, /wait for approval, and retry/)
+  assert.match(guide, /Never probe SSH, LAN, or Tailscale directly and do not give up/)
+  assert.match(guide, /Remote desktop tools are NOT this machine/)
+  assert.match(guide, /cu_\*_remote_access/)
+  assert.match(guide, /bash\/file/)
+  assert.match(guide, /Use tool calls, not shell commands/)
+  const shorter = remoteFirstUseGuidance({ host: 'agentvm', name: 'ally' }, 'cu_', 7200)
+  assert.match(shorter, /expires in 2 hours/)
+  assert.match(shorter, /cu_\*_ally/)
+  const renewal = tailcatRenewalMessage({
+    desktopLabel: 'the remote desktop "ally"',
+    warningLeadSec: DEFAULT_TAILCAT_WARNING_LEAD_SEC,
+    canRenew: true,
+  })
+  assert.match(renewal, /expires in about an hour/i)
+  assert.match(renewal, /Do you want to renew it\?/i)
+  assert.match(renewal, /rw_tailcat\(action="renew", seconds=\.\.\.\)/)
+  const genericRenewal = tailcatRenewalMessage({
+    desktopLabel: 'the remote desktop "ally"',
+    warningLeadSec: DEFAULT_TAILCAT_WARNING_LEAD_SEC,
+    canRenew: false,
+  })
+  assert.match(genericRenewal, /renew the tailcat connection in dsh-remote/)
+  assert.match(genericRenewal, /ask the user/)
+  assert.doesNotMatch(genericRenewal, /rw_tailcat/)
+}
+
+// One-shot first-use tracking is keyed by the agent thread, not by the call.
+{
+  const tracker = new RemoteFirstUseTracker()
+  assert.equal(tracker.firstUse('thread-1'), true)
+  assert.equal(tracker.firstUse('thread-1'), false)
+  assert.equal(tracker.firstUse('thread-2'), true)
+}
+
+// User-message construction uses the harness factory when available and keeps
+// the identified-message invariant when it is not.
+{
+  const bare = { tools: { register: () => () => {} } } as PluginContext
+  const fallback = createUserMessageLike(bare, 'hello', 'cu-test')
+  assert.equal(fallback.role, 'user')
+  assert.match(String(fallback.id), /^[0-9a-f-]{36}$/)
+  assert.deepEqual(fallback.content, [{ type: 'text', text: 'hello' }])
+  assert.deepEqual(fallback.source, { kind: 'cu-test' })
+
+  const withFactory: PluginContext = {
+    tools: { register: () => () => {} },
+    get(service: string) {
+      if (service !== 'llm') return undefined
+      return {
+        createUserMessage(input: { content: unknown, source: unknown }) {
+          return { id: 'factory-id', role: 'user', content: input.content, source: input.source }
+        },
+      }
+    },
+  }
+  assert.equal(createUserMessageLike(withFactory, 'hello', 'cu-test').id, 'factory-id')
+
+  assert.equal(hasTailcatRenewal(bare), false, 'no remote-sub service and no rw_tailcat tool')
+  assert.equal(
+    hasTailcatRenewal({ ...bare, get: (service: string) => service === 'dshRemote' ? { apiVersion: 1 } : undefined }),
+    true,
+    'the dshRemote service announces the renewal tool',
+  )
+  assert.equal(
+    hasTailcatRenewal({
+      tools: {
+        register: () => () => {},
+        get: (tool: string) => tool === 'rw_tailcat' ? {} : undefined,
+      } as unknown as PluginContext['tools'],
+    }),
+    true,
+    'a registered rw_tailcat tool announces renewal too',
+  )
+}
 {
   const named = buildDefinition(
     TOOL_SPECS.find((spec) => spec.suffix === 'status')!,
@@ -423,6 +543,397 @@ assert.equal(reminderTarget(undefined), undefined)
   remote?.dispose()
 }
 
+// --- remote first-use guidance and Tailcat expiry reminder -------------------
+
+{
+  // A tiny deterministic scheduler: tests step the clock and run due callbacks
+  // instead of sleeping.
+  let currentMs = 1_000
+  let nextHandle = 0
+  const scheduled = new Map<number, { run: () => void, at: number }>()
+  const timerCtx = (extra: Partial<PluginContext> = {}): PluginContext => ({
+    tools: { register: () => () => {} },
+    schedule(run: () => void, ms: number) {
+      const handle = ++nextHandle
+      scheduled.set(handle, { run, at: currentMs + ms })
+      return handle
+    },
+    clearSchedule(handle: unknown) {
+      scheduled.delete(handle as number)
+    },
+    ...extra,
+  })
+  const advanceTo = (ms: number): void => {
+    currentMs = ms
+    for (;;) {
+      const due = [...scheduled.entries()].filter(([, entry]) => entry.at <= currentMs)
+        .sort((a, b) => a[1].at - b[1].at)
+      if (due.length === 0) return
+      for (const [handle, entry] of due) {
+        if (!scheduled.has(handle)) continue
+        scheduled.delete(handle)
+        entry.run()
+      }
+    }
+  }
+
+  const calls: Array<{ service: string, request: Record<string, unknown> }> = []
+  const delivered: Array<{ target: ReminderTarget, message: string }> = []
+  const deliveryCtx = timerCtx({
+    get(service: string) {
+      if (service === 'subagents' || service === 'sessionController') {
+        return { prompt: async (request: Record<string, unknown>) => { calls.push({ service, request }) } }
+      }
+      return undefined
+    },
+  })
+  const expiry = new RemoteTailcatExpiryReminder({
+    maxRuntimeSec: 86_400,
+    warningLeadSec: 3_600,
+    schedule: (run, ms) => deliveryCtx.schedule!(run, ms),
+    clearSchedule: (handle) => deliveryCtx.clearSchedule!(handle),
+    desktopLabel: 'the remote desktop "ally"',
+    deliver: (target, message) => deliverReminder(deliveryCtx, target, message),
+  })
+  const rootAgent = { id: 'root-1', session: { header: { id: 'root-1' } } }
+  const childAgent = { id: 'child-1', session: { header: { id: 'child-1', origin: 'subagent' } } }
+  expiry.use(rootAgent)
+  assert.equal(scheduled.size, 1, 'one remote use arms exactly one expiry reminder')
+  const [expiryHandle, expiryEntry] = [...scheduled.entries()][0]
+  assert.equal(expiryEntry.at - currentMs, 86_400_000 - 3_600_000, 'the reminder fires at 23h on a 24h Tailcat lifetime')
+
+  // A second call from the same agent does not extend or duplicate the timer.
+  expiry.use(rootAgent)
+  assert.equal(scheduled.size, 1)
+  assert.equal(scheduled.has(expiryHandle), true)
+  // Another agent using the remote desktop joins the holders without arming a
+  // second timer; the one session timer expires the shared Tailcat tunnel.
+  expiry.use(childAgent)
+  assert.equal(scheduled.size, 1, 'the Tailcat session has one expiry timer')
+
+  // 22h59m50s: nothing yet.
+  advanceTo(currentMs + 22 * 3_600_000 + 59 * 60_000 + 50_000)
+  await Promise.resolve()
+  assert.equal(calls.length, 0, 'the reminder waits until one hour before expiry')
+  // 23h: both agents are told, routed like the idle check-in.
+  advanceTo(currentMs + 10_000)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(calls.length, 2, 'the reminder reaches every agent that used the remote desktop')
+  assert.deepEqual(calls.map((call) => call.service).sort(), ['sessionController', 'subagents'])
+  const text = String((calls[0].request.content as Array<{ text?: string }>)[0]?.text ?? '')
+  assert.match(text, /Tailcat expires in about an hour/)
+  assert.match(text, /renew/i)
+  assert.match(text, /rw_tailcat\(action="renew", seconds=\.\.\.\)/)
+  assert.match(text, /the remote desktop "ally"/)
+  assert.equal(scheduled.size, 0, 'the expiry reminder is one-shot')
+
+  // Without the remote-sub renewal tool, the reminder points at dsh-remote or the user.
+  const generic = new RemoteTailcatExpiryReminder({
+    maxRuntimeSec: 86_400,
+    warningLeadSec: 3_600,
+    schedule: (run, ms) => deliveryCtx.schedule!(run, ms),
+    clearSchedule: (handle) => deliveryCtx.clearSchedule!(handle),
+    desktopLabel: 'the remote desktop "ally"',
+    canRenew: false,
+    deliver: (target, message) => { delivered.push({ target, message }) },
+  })
+  generic.use({ id: 'solo', header: { id: 'solo' } })
+  const soloEntry = [...scheduled.values()][0]
+  assert.equal(soloEntry.at - currentMs, 23 * 3_600_000)
+  advanceTo(soloEntry.at)
+  assert.equal(delivered.length, 1)
+  assert.match(delivered[0].message, /renew the tailcat connection in dsh-remote/)
+  assert.match(delivered[0].message, /ask the user/)
+  assert.doesNotMatch(delivered[0].message, /rw_tailcat/)
+
+  // Config overrides move both the deadline and the warning lead.
+  const short = new RemoteTailcatExpiryReminder({
+    maxRuntimeSec: 7_200,
+    warningLeadSec: 600,
+    schedule: (run, ms) => deliveryCtx.schedule!(run, ms),
+    clearSchedule: (handle) => deliveryCtx.clearSchedule!(handle),
+    deliver: () => {},
+  })
+  short.use({ id: 'short', header: { id: 'short' } })
+  assert.equal([...scheduled.values()][0].at - currentMs, 7_200_000 - 600_000)
+  short.dispose()
+  assert.equal(scheduled.size, 0, 'dispose clears the pending expiry reminder')
+  expiry.dispose()
+  assert.equal(scheduled.size, 0, 'dispose clears every agent reminder')
+}
+
+{
+  // A reminder whose lease is shorter than the warning lead fires immediately,
+  // and a delivery failure is reported without breaking anything.
+  const errors: unknown[] = []
+  const deliveredMessages: string[] = []
+  const reminder = new RemoteTailcatExpiryReminder({
+    maxRuntimeSec: 600,
+    warningLeadSec: 3_600,
+    schedule: (run) => { run(); return 1 },
+    clearSchedule: () => {},
+    deliver: (_target, message) => { deliveredMessages.push(message) },
+    onError: (error) => errors.push(error),
+  })
+  reminder.use({ id: 'tiny', header: { id: 'tiny' } })
+  assert.equal(deliveredMessages.length, 1)
+  assert.match(deliveredMessages[0], /rw_tailcat/)
+  reminder.dispose()
+
+  const failing = new RemoteTailcatExpiryReminder({
+    maxRuntimeSec: 600,
+    warningLeadSec: 3_600,
+    schedule: (run) => { run(); return 1 },
+    clearSchedule: () => {},
+    deliver: () => { throw new Error('inbox gone') },
+    onError: (error) => errors.push(error),
+  })
+  failing.use({ id: 'tiny', header: { id: 'tiny' } })
+  assert.equal(errors.length, 1)
+  failing.dispose()
+}
+
+// --- delivery: first-use guidance --------------------------------------------
+
+function deliverFakeContext(deliveries: Array<{ service: string, request: Record<string, unknown> }>): PluginContext {
+  const base = fakeContext()
+  return {
+    ...base.ctx,
+    get(service: string) {
+      if (service === 'sessionController' || service === 'subagents') {
+        return {
+          prompt: async (request: Record<string, unknown>) => {
+            deliveries.push({ service, request })
+          },
+        }
+      }
+      return base.ctx.get?.(service)
+    },
+  }
+}
+
+{
+  // First-use guidance is delivered once per agent thread through the session
+  // controller / subagent prompt, and goes quiet when no service is mounted.
+  const deliveries: Array<{ service: string, request: Record<string, unknown> }> = []
+  const ctx = deliverFakeContext(deliveries)
+  const tracker = new RemoteFirstUseTracker()
+  const root = { id: 'main-1', session: { header: { id: 'main-1' } } }
+  const child = { id: 'child-1', session: { header: { id: 'child-1', origin: 'subagent' } } }
+  assert.equal(await tracker.announceFirstUse(ctx, root, 'guide'), true)
+  assert.equal(await tracker.announceFirstUse(ctx, root, 'guide'), false, 'one guide per agent thread')
+  assert.equal(await tracker.announceFirstUse(ctx, child, 'guide'), true)
+  assert.equal(deliveries.length, 2)
+  assert.equal(deliveries[0].service, 'sessionController')
+  assert.equal(deliveries[0].request.mode, 'queue')
+  assert.equal(deliveries[0].request.sessionId, 'main-1')
+  assert.deepEqual(deliveries[0].request.content, [{ type: 'text', text: 'guide' }])
+  assert.equal(deliveries[1].service, 'subagents')
+  assert.equal(deliveries[1].request.childSessionId, 'child-1')
+  // Services missing: the guidance is still consumed so it is not retried every
+  // call, and failure never throws.
+  const bare = { tools: { register: () => () => {} } } as PluginContext
+  const bareTracker = new RemoteFirstUseTracker()
+  assert.equal(await bareTracker.announceFirstUse(bare, root, 'guide'), false)
+  assert.equal(bareTracker.firstUse('main-1'), false, 'a missing service must not re-fire forever')
+}
+
+{
+  // An agent with an inbox gets the guide prepended as a normal user message;
+  // the harness factory is used when available, and a fallback id otherwise.
+  const prepended: Array<{ target: string, message: Record<string, unknown> }> = []
+  const agent = {
+    id: 'thread-9',
+    session: { header: { id: 'thread-9' } },
+    inbox: {
+      prepend(target: string, message: Record<string, unknown>) {
+        prepended.push({ target, message })
+      },
+    },
+  }
+  const ctx = {
+    tools: { register: () => () => {} },
+    get(service: string) {
+      if (service === 'llm') {
+        return {
+          createUserMessage(input: { content: unknown, source: unknown }) {
+            return { id: 'from-factory', role: 'user', content: input.content, source: input.source }
+          },
+        }
+      }
+      return undefined
+    },
+  } as unknown as PluginContext
+  const tracker = new RemoteFirstUseTracker()
+  assert.equal(await tracker.announceFirstUse(ctx, agent, 'remote guide'), true)
+  assert.equal(await tracker.announceFirstUse(ctx, agent, 'remote guide'), false)
+  assert.equal(prepended.length, 1)
+  assert.equal(prepended[0].target, 'next-step')
+  assert.equal(prepended[0].message.id, 'from-factory')
+  assert.equal(prepended[0].message.role, 'user')
+  assert.deepEqual(prepended[0].message.content, [{ type: 'text', text: 'remote guide' }])
+  assert.deepEqual(prepended[0].message.source, { kind: 'cu-first-use' })
+}
+
+// --- bridge protocol against a fake launcher ---------------------------------
+
+const scratch = mkdtempSync(join(tmpdir(), 'dsh-cu-selfcheck-'))
+const fakeLauncher = join(scratch, 'fake-bridge.mjs')
+writeFileSync(fakeLauncher, `#!/usr/bin/env node
+process.stdin.setEncoding('utf8')
+let buffer = ''
+process.stdin.on('data', (chunk) => {
+  buffer += chunk
+  for (;;) {
+    const index = buffer.indexOf('\\n')
+    if (index < 0) return
+    const line = buffer.slice(0, index); buffer = buffer.slice(index + 1)
+    if (line.trim() === '') continue
+    const request = JSON.parse(line)
+    if (request.op === 'hang') continue
+    if (request.op === 'shutdown') {
+      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result: { stopping: true } }) + '\\n')
+      setTimeout(() => process.exit(0), 5)
+      continue
+    }
+    if (request.op === 'fail') {
+      process.stdout.write(JSON.stringify({ id: request.id, ok: false, error: { code: 'FAKE_FAIL', message: 'nope', detail: { x: 1 } } }) + '\\n')
+      continue
+    }
+    if (request.op === 'argv') {
+      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result: { argv: process.argv.slice(2) } }) + '\\n')
+      continue
+    }
+    if (request.op === 'screenshot') {
+      const result = {
+        path: '/remote/desk.jpg',
+        backend: 'screenshot2',
+        pixels: [10, 10],
+        logical: { origin: [0, 0], size: [10, 10] },
+      }
+      if (request.args && request.args.inline === true) {
+        result.inlineData = Buffer.from('remote-jpeg').toString('base64')
+        result.mediaType = 'image/jpeg'
+      }
+      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result }) + '\\n')
+      continue
+    }
+    if (request.op === 'batch') {
+      const steps = Array.isArray(request.args && request.args.steps) ? request.args.steps : []
+      const results = steps.map((step) => {
+        if (!step || step.op !== 'screenshot') {
+          return { op: step.op, ok: true, result: { op: step.op, args: step.args } }
+        }
+        const result = {
+          path: '/remote/batch.jpg',
+          backend: 'screenshot2',
+          pixels: [10, 10],
+          logical: { origin: [0, 0], size: [10, 10] },
+        }
+        if (step.args && step.args.inline === true) {
+          result.inlineData = Buffer.from('batch-jpeg').toString('base64')
+          result.mediaType = 'image/jpeg'
+        }
+        return { op: 'screenshot', ok: true, result }
+      })
+      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result: { results, failedAt: null } }) + '\\n')
+      continue
+    }
+    // Split one frame across two writes to prove the client frames on newlines.
+    const frame = JSON.stringify({ id: request.id, ok: true, result: { op: request.op, args: request.args } }) + '\\n'
+    process.stdout.write(frame.slice(0, 5))
+    setTimeout(() => process.stdout.write(frame.slice(5)), 5)
+  }
+})
+`)
+chmodSync(fakeLauncher, 0o755)
+
+{
+  // The first guide is delivered into the thread inbox (once) before the bridge
+  // call runs, so even a failing first remote call teaches the agent. The guide
+  // is not repeated on later calls, and the tool result itself is unchanged.
+  const events: string[] = []
+  const remoteCtxDeliveries: Array<{ service: string, request: Record<string, unknown> }> = []
+  const e2e = fakeContext()
+  const e2eCtxWithTools: PluginContext = {
+    ...e2e.ctx,
+    get(service: string) {
+      if (service === 'sessionController' || service === 'subagents') {
+        return {
+          prompt: async (request: Record<string, unknown>) => {
+            events.push('guide')
+            remoteCtxDeliveries.push({ service, request })
+          },
+        }
+      }
+      return e2e.ctx.get?.(service)
+    },
+    schedule: (run, ms) => {
+      events.push(`schedule:${String(ms)}`)
+      return { run, ms }
+    },
+    clearSchedule: () => {},
+  }
+  const e2eTeardown: unknown = await apply(e2eCtxWithTools, {
+    bridgeCommand: [process.execPath, fakeLauncher],
+    desktopName: 'ally',
+    enableSkill: false,
+    requestTimeoutMs: 3_000,
+  })
+  const e2eTool = e2e.registered.find((tool) => tool.name === 'cu_status_ally') as unknown as {
+    output: { render(args: unknown, value: unknown): Array<{ type: string, text: string }> }
+    execute(args: Record<string, unknown>, exec: { signal: AbortSignal, agent?: unknown }): Promise<unknown>
+  }
+  const e2eAgent = { id: 'e2e-agent', session: { header: { id: 'e2e-agent' } } }
+  const e2eSignal = new AbortController().signal
+  const e2eFirst = await e2eTool.execute({}, { signal: e2eSignal, agent: e2eAgent })
+  await Promise.resolve()
+  assert.equal(remoteCtxDeliveries.length, 1, 'the first remote call queues one guide')
+  const guideRequest = remoteCtxDeliveries[0].request
+  assert.equal(guideRequest.mode, 'queue')
+  assert.equal(guideRequest.sessionId, 'e2e-agent')
+  assert.match(String((guideRequest.content as Array<{ text?: string }>)[0]?.text), /Tailcat/)
+  assert.ok(events.includes('guide'), 'delivery happens before the bridge work')
+  const e2eFirstText = e2eTool.output.render({}, e2eFirst)[0].text
+  assert.match(e2eFirstText, /^Remote desktop "ally" — NOT this machine;/)
+  const e2eSecondText = e2eTool.output.render({}, await e2eTool.execute({}, { signal: e2eSignal, agent: e2eAgent }))[0].text
+  assert.doesNotMatch(e2eSecondText, /Authentication is through Tailscale/, 'the guide is a first-use only event')
+  await Promise.resolve()
+  assert.equal(remoteCtxDeliveries.length, 1, 'the second remote call must not duplicate the guide')
+  assert.ok(events.some((event) => event.startsWith('schedule:')), 'remote use arms the timers')
+  await (e2eTeardown as () => Promise<void>)()
+
+  // Local deployment: no first-use guide, no expiry reminder, no renewal text.
+  const localDeliveries: Array<{ service: string, request: Record<string, unknown> }> = []
+  const localCtx = deliverFakeContext(localDeliveries)
+  const localSetup = fakeContext()
+  const localCtxWithTools: PluginContext = { ...localCtx, tools: localSetup.ctx.tools }
+  const scheduledLocal: number[] = []
+  localCtxWithTools.schedule = (_run, ms) => { scheduledLocal.push(ms); return 1 }
+  localCtxWithTools.clearSchedule = () => {}
+  const localTeardown2: unknown = await apply(localCtxWithTools, {
+    bridgePath: fakeLauncher,
+    enableSkill: false,
+    requestTimeoutMs: 3_000,
+  })
+  const localStatus = localSetup.registered.find((tool) => tool.name === 'cu_status') as unknown as {
+    output: { render(args: unknown, value: unknown): Array<{ type: string, text: string }> }
+    execute(args: Record<string, unknown>, exec: { signal: AbortSignal, agent?: unknown }): Promise<unknown>
+  }
+  const localAgent = { id: 'local-agent', session: { header: { id: 'local-agent' } } }
+  const localText = localStatus.output.render(
+    {},
+    await localStatus.execute({}, { signal: e2eSignal, agent: localAgent }),
+  )[0].text
+  assert.doesNotMatch(localText, /Tailscale/, 'a local deployment never receives remote guidance')
+  assert.doesNotMatch(localText, /Tailcat/, 'a local deployment never mentions Tailcat')
+  await Promise.resolve()
+  assert.equal(localDeliveries.length, 0, 'local use queues nothing')
+  assert.equal(scheduledLocal.length, 0, 'local use schedules no expiry reminder')
+  await (localTeardown2 as () => void)()
+}
+
 // --- rendering ---------------------------------------------------------------
 
 assert.match(renderResult({ a: 1 }), /"a": 1/)
@@ -563,78 +1074,6 @@ await (labelledTeardown as () => Promise<void>)
   await (unnamedTeardown as () => void)()
 }
 
-// --- bridge protocol against a fake launcher ---------------------------------
-
-const scratch = mkdtempSync(join(tmpdir(), 'dsh-cu-selfcheck-'))
-const fakeLauncher = join(scratch, 'fake-bridge.mjs')
-writeFileSync(fakeLauncher, `#!/usr/bin/env node
-process.stdin.setEncoding('utf8')
-let buffer = ''
-process.stdin.on('data', (chunk) => {
-  buffer += chunk
-  for (;;) {
-    const index = buffer.indexOf('\\n')
-    if (index < 0) return
-    const line = buffer.slice(0, index); buffer = buffer.slice(index + 1)
-    if (line.trim() === '') continue
-    const request = JSON.parse(line)
-    if (request.op === 'hang') continue
-    if (request.op === 'shutdown') {
-      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result: { stopping: true } }) + '\\n')
-      setTimeout(() => process.exit(0), 5)
-      continue
-    }
-    if (request.op === 'fail') {
-      process.stdout.write(JSON.stringify({ id: request.id, ok: false, error: { code: 'FAKE_FAIL', message: 'nope', detail: { x: 1 } } }) + '\\n')
-      continue
-    }
-    if (request.op === 'argv') {
-      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result: { argv: process.argv.slice(2) } }) + '\\n')
-      continue
-    }
-    if (request.op === 'screenshot') {
-      const result = {
-        path: '/remote/desk.jpg',
-        backend: 'screenshot2',
-        pixels: [10, 10],
-        logical: { origin: [0, 0], size: [10, 10] },
-      }
-      if (request.args && request.args.inline === true) {
-        result.inlineData = Buffer.from('remote-jpeg').toString('base64')
-        result.mediaType = 'image/jpeg'
-      }
-      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result }) + '\\n')
-      continue
-    }
-    if (request.op === 'batch') {
-      const steps = Array.isArray(request.args && request.args.steps) ? request.args.steps : []
-      const results = steps.map((step) => {
-        if (!step || step.op !== 'screenshot') {
-          return { op: step.op, ok: true, result: { op: step.op, args: step.args } }
-        }
-        const result = {
-          path: '/remote/batch.jpg',
-          backend: 'screenshot2',
-          pixels: [10, 10],
-          logical: { origin: [0, 0], size: [10, 10] },
-        }
-        if (step.args && step.args.inline === true) {
-          result.inlineData = Buffer.from('batch-jpeg').toString('base64')
-          result.mediaType = 'image/jpeg'
-        }
-        return { op: 'screenshot', ok: true, result }
-      })
-      process.stdout.write(JSON.stringify({ id: request.id, ok: true, result: { results, failedAt: null } }) + '\\n')
-      continue
-    }
-    // Split one frame across two writes to prove the client frames on newlines.
-    const frame = JSON.stringify({ id: request.id, ok: true, result: { op: request.op, args: request.args } }) + '\\n'
-    process.stdout.write(frame.slice(0, 5))
-    setTimeout(() => process.stdout.write(frame.slice(5)), 5)
-  }
-})
-`)
-chmodSync(fakeLauncher, 0o755)
 
 const fakeConfig = resolveConfig({ bridgePath: fakeLauncher, requestTimeoutMs: 3_000 })
 const fakeClient = new BridgeClient(fakeConfig, fakeLauncher)
