@@ -50,6 +50,10 @@ export declare const DEFAULT_LAUNCH_TIMEOUT_MS = 20000;
 export declare const DEFAULT_SCREENSHOT_MAX_EDGE = 0;
 /** Default minutes before a remote-desktop agent is asked whether it still needs the desktop. */
 export declare const DEFAULT_STILL_USING_MINUTES = 30;
+/** Default Tailcat session lifetime (24 hours). */
+export declare const DEFAULT_TAILCAT_SESSION_MAX_RUNTIME_SEC = 86400;
+/** Default lead time before Tailcat expiry for the renewal reminder (1 hour). */
+export declare const DEFAULT_TAILCAT_WARNING_LEAD_SEC = 3600;
 /** How long a disposed bridge gets to exit on its own before it is killed (ms). */
 export declare const DISPOSE_GRACE_MS = 2000;
 /**
@@ -119,6 +123,17 @@ export interface Config {
      * `bridgeCommand` (remote) deployment arms the timer.
      */
     stillUsingMinutes?: number;
+    /**
+     * Lifetime of the remote Tailcat session in seconds. Default 86400 (24 hours).
+     * Around one hour before this lifetime ends, agents that used the remote
+     * desktop are asked whether to renew. Ignored for a local bridge.
+     */
+    tailcatSessionMaxRuntimeSec?: number;
+    /**
+     * Seconds before the Tailcat lifetime ends when the renewal reminder fires.
+     * Default 3600 (one hour). 0 fires at expiry. Ignored for a local bridge.
+     */
+    tailcatWarningLeadSec?: number;
     /** Extra environment variables for the bridge, merged last. */
     env?: Record<string, string>;
 }
@@ -126,8 +141,14 @@ export interface Config {
 export interface PluginContext {
     tools: {
         register(definition: unknown): () => void;
+        /** Optional registry lookup, used to detect a mounted `rw_tailcat` tool. */
+        get?(name: string): unknown;
     };
     get?(service: string): unknown;
+    /** Injectable one-shot scheduler; defaults to ref'd `setTimeout`. */
+    schedule?(callback: () => void, ms: number): unknown;
+    /** Cancel a handle returned by `schedule`. */
+    clearSchedule?(handle: unknown): void;
     logger?: {
         info(message: string, ...rest: unknown[]): void;
         warn(message: string, ...rest: unknown[]): void;
@@ -151,6 +172,8 @@ export interface ResolvedConfig {
     desktopName: string | undefined;
     machineName: string | undefined;
     stillUsingMinutes: number;
+    tailcatSessionMaxRuntimeSec: number;
+    tailcatWarningLeadSec: number;
     env: Record<string, string>;
 }
 /** How a screenshot result from an external bridge is made readable locally. */
@@ -247,6 +270,120 @@ export declare function isSubagentHeader(header: ReminderTarget['header']): bool
  * @returns the session id and the header fields that choose the delivery route.
  */
 export declare function reminderTarget(agent: unknown): ReminderTarget | undefined;
+/**
+ * Build a user message shaped like the harness's `createUserMessage`, using
+ * the `llm` service factory when it is mounted and falling back to a plain
+ * identified message otherwise. Session restore requires a non-empty `id`.
+ * @param ctx - plugin context that may expose `llm`.
+ * @param text - message text.
+ * @param kind - source kind.
+ * @returns the message object.
+ */
+export declare function createUserMessageLike(ctx: PluginContext, text: string, kind?: string): {
+    id: string;
+    role: 'user';
+    content: Array<{
+        type: 'text';
+        text: string;
+    }>;
+    source: {
+        kind: string;
+    };
+};
+/**
+ * Tracks which agent threads have already received the remote first-use guide.
+ * One guide per thread, even when the first call fails or delivery is missing.
+ */
+export declare class RemoteFirstUseTracker {
+    private readonly seen;
+    private readonly anonymous;
+    private nextAnonymous;
+    private keyFor;
+    /** Consume the first use of a key: true only the first time. */
+    firstUse(key: string): boolean;
+    /** True the first time this agent calls a remote tool, false after that. */
+    consume(agent: unknown): boolean;
+    /**
+     * Consume first use for the agent and deliver the guide. Returns true only
+     * when this call was the first for the thread and a route accepted it.
+     */
+    announceFirstUse(ctx: PluginContext, agent: unknown, message: string): Promise<boolean>;
+}
+/**
+ * True when the deployment can renew Tailcat through the remote plugin: its
+ * `dshRemote` service is mounted or `rw_tailcat` is a registered tool.
+ * @param ctx - plugin context.
+ * @returns whether `rw_tailcat(action="renew", ...)` is available.
+ */
+export declare function hasTailcatRenewal(ctx: PluginContext): boolean;
+/**
+ * The first-use operating model for a remote desktop bridge. Covers Tailscale
+ * authentication, the Tailcat persistent SSH route and its lifetime, the
+ * username requirement, the Tailscale SSH check link goal, and local/remote
+ * separation.
+ * @param desktop - remote desktop identity.
+ * @param prefix - tool-name prefix.
+ * @param maxRuntimeSec - Tailcat session lifetime in seconds.
+ * @returns the guidance text.
+ */
+export declare function remoteFirstUseGuidance(desktop: RemoteDesktop, prefix?: string, maxRuntimeSec?: number): string;
+/**
+ * Text of the renewal reminder delivered around one hour before a remote
+ * Tailcat session expires.
+ * @param options - desktop label, lead time, and whether rw_tailcat is available.
+ * @returns the reminder text.
+ */
+export declare function tailcatRenewalMessage(options: {
+    desktopLabel: string;
+    warningLeadSec?: number;
+    canRenew?: boolean;
+}): string;
+/** Options for {@link RemoteTailcatExpiryReminder}. */
+export interface RemoteTailcatExpiryReminderOptions {
+    maxRuntimeSec: number;
+    warningLeadSec: number;
+    desktopLabel: string;
+    deliver: (target: ReminderTarget, message: string) => Promise<void> | void;
+    schedule?: (callback: () => void, ms: number) => unknown;
+    clearSchedule?: (handle: unknown) => void;
+    canRenew?: boolean | (() => boolean);
+    onError?: (error: unknown) => void;
+}
+/**
+ * One-shot Tailcat expiry reminder for the remote desktop session. Armed by the
+ * first remote use; when it fires (warningLeadSec before maxRuntimeSec) every
+ * agent that used the remote desktop is asked whether to renew.
+ */
+export declare class RemoteTailcatExpiryReminder {
+    private readonly delayMs;
+    private readonly warningLeadSec;
+    private readonly desktopLabel;
+    private readonly deliver;
+    private readonly schedule;
+    private readonly clearSchedule;
+    private readonly canRenew;
+    private readonly onError;
+    private readonly holders;
+    private handle;
+    private token;
+    private fired;
+    private disposed;
+    constructor(options: RemoteTailcatExpiryReminderOptions);
+    /** Register an agent that used the remote desktop; arms the timer once. */
+    use(agent: unknown): void;
+    private fire;
+    private safeCanRenew;
+    /** Cancel the pending reminder and forget the holders. */
+    dispose(): void;
+}
+/**
+ * Build the Tailcat expiry reminder for a remote bridge and its context hooks.
+ * @param ctx - plugin context (clock, scheduler, delivery services).
+ * @param config - resolved configuration.
+ * @param desktop - derived remote identity.
+ * @returns the reminder, or undefined for a local bridge.
+ */
+export declare function createTailcatExpiryReminder(ctx: PluginContext, config: ResolvedConfig, desktop: RemoteDesktop | undefined): RemoteTailcatExpiryReminder | undefined;
 /**
  * Queue a text prompt into the session that used the remote desktop.
  * @param ctx - plugin context with `sessionController` or `subagents`.
@@ -472,11 +609,12 @@ export declare const TOOL_SPECS: readonly ToolSpec[];
  * @param prefix - tool-name prefix.
  * @param launchTimeoutMs - budget for the launching tool.
  * @param transfer - remote screenshot transfer settings; omitted for a local bridge.
- * @param hooks - remote identity and per-call callback.
+ * @param hooks - remote identity, per-call callback, and optional first-use guide.
  * @returns the definition to register.
  */
 export declare function buildDefinition(spec: ToolSpec, client: BridgeClient, prefix: string, launchTimeoutMs: number, transfer?: ScreenshotTransfer, hooks?: {
     onUse?: (agent: unknown) => void;
+    onFirstUse?: (agent: unknown) => void;
     remoteDesktop?: RemoteDesktop;
 }): unknown;
 /**
