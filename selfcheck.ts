@@ -19,6 +19,7 @@ import {
   buildDefinition,
   createUserMessageLike,
   createRemoteUseReminder,
+  createTailcatExpiryReminder,
   DEFAULT_TAILCAT_SESSION_MAX_RUNTIME_SEC,
   DEFAULT_TAILCAT_WARNING_LEAD_SEC,
   deliverReminder,
@@ -692,6 +693,30 @@ assert.equal(reminderTarget(undefined), undefined)
   failing.use({ id: 'tiny', header: { id: 'tiny' } })
   assert.equal(errors.length, 1)
   failing.dispose()
+}
+
+{
+  // The Cordis context rejects undeclared property access: ctx.schedule and
+  // ctx.clearSchedule are not injected by this plugin, so reading them throws
+  // "cannot get property ... without inject" and aborts remote registration.
+  // Build the reminder with a context whose unknown properties throw, as the
+  // real host does, and confirm it falls back to the default timers.
+  const strictContext = new Proxy(fakeContext().ctx, {
+    get(target, prop, receiver) {
+      if (prop === 'schedule' || prop === 'clearSchedule') {
+        throw new Error(`cannot get property "${String(prop)}" without inject`)
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+  const desktop = remoteDesktopInfo(
+    resolveConfig({ bridgeCommand: ['tailcat', 'tcABC'], desktopName: 'ally' }),
+    'agentvm',
+  )
+  assert.ok(desktop !== undefined)
+  const reminder = createTailcatExpiryReminder(strictContext, resolveConfig({ bridgeCommand: ['tailcat', 'tcABC'], desktopName: 'ally' }), desktop)
+  assert.ok(reminder instanceof RemoteTailcatExpiryReminder, 'a strict Cordis context still builds the reminder')
+  reminder?.dispose()
 }
 
 // --- delivery: first-use guidance --------------------------------------------
