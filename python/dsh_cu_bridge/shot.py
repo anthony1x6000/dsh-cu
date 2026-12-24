@@ -304,11 +304,20 @@ def _capture_spectacle(mode: str, output: Path, include_cursor: bool = False, ex
                 "sandbox?); Spectacle needs a writable one, so it was given a private directory "
                 "instead — if this still failed, run the plugin from an unsandboxed process."
             )
+        if "qt platform plugin" in detail.lower():
+            hint += (
+                " Spectacle could not connect to a display server "
+                "(check WAYLAND_DISPLAY/DISPLAY or try backend=\"screenshot2\")."
+            )
         raise BridgeError(
             f"Spectacle wrote no image (exit {completed.returncode}): {detail or 'no output'}.{hint}",
             "SCREENSHOT_EMPTY",
         )
     return output
+
+
+def _is_not_authorized(exc: BridgeError) -> bool:
+    return exc.code == "SCREENSHOT_NOT_AUTHORIZED" or NO_AUTHORIZED in str(exc)
 
 
 def _screenshot_dir() -> Path:
@@ -479,25 +488,30 @@ def capture_workspace(
     if backend in ("auto", "screenshot2"):
         available, detail = screenshot2_status(refresh=refresh_authorization)
         if available:
-            frame = _capture_raw(
-                "CaptureWorkspace",
-                [],
-                {
-                    "include-cursor": dbus.Boolean(include_cursor),
-                    "hide-caller-windows": dbus.Boolean(False),
-                },
-            )
-            image = _image_from_raw(frame)
-            reason = ""
-            if abs(frame["scale"] - 1.0) > 1e-6 or abs(image.width - virtual[2]) > 2 or abs(image.height - virtual[3]) > 2:
-                reason = (
-                    f"ScreenShot2 returned {image.width}x{image.height} at scale {frame['scale']:g}, "
-                    f"not KWin's logical workspace {virtual[2]}x{virtual[3]}"
+            try:
+                frame = _capture_raw(
+                    "CaptureWorkspace",
+                    [],
+                    {
+                        "include-cursor": dbus.Boolean(include_cursor),
+                        "hide-caller-windows": dbus.Boolean(False),
+                    },
                 )
-            return _finalize(
-                image, path, backend="screenshot2", origin=[virtual[0], virtual[1]],
-                size=[virtual[2], virtual[3]], scale=frame["scale"], max_edge=max_edge, reason=reason,
-            )
+            except BridgeError as exc:
+                if backend != "auto" or not _is_not_authorized(exc):
+                    raise
+            else:
+                image = _image_from_raw(frame)
+                reason = ""
+                if abs(frame["scale"] - 1.0) > 1e-6 or abs(image.width - virtual[2]) > 2 or abs(image.height - virtual[3]) > 2:
+                    reason = (
+                        f"ScreenShot2 returned {image.width}x{image.height} at scale {frame['scale']:g}, "
+                        f"not KWin's logical workspace {virtual[2]}x{virtual[3]}"
+                    )
+                return _finalize(
+                    image, path, backend="screenshot2", origin=[virtual[0], virtual[1]],
+                    size=[virtual[2], virtual[3]], scale=frame["scale"], max_edge=max_edge, reason=reason,
+                )
         if backend == "screenshot2":
             raise BridgeError(detail, "SCREENSHOT_NOT_AUTHORIZED")
     _capture_spectacle("-f", path, include_cursor=include_cursor)
@@ -540,22 +554,27 @@ def capture_window(
     if backend in ("auto", "screenshot2"):
         available, detail = screenshot2_status(refresh=refresh_authorization)
         if available:
-            frame = _capture_raw(
-                "CaptureWindow",
-                [window["id"]],
-                {
-                    "include-cursor": dbus.Boolean(include_cursor),
-                    "include-decoration": dbus.Boolean(True),
-                    "include-shadow": dbus.Boolean(False),
-                    "hide-caller-windows": dbus.Boolean(False),
-                },
-            )
-            image = _image_from_raw(frame)
-            origin, reason = _window_origin(window, image.width, image.height, frame["scale"])
-            return _finalize(
-                image, path, backend="screenshot2", origin=origin, size=[image.width, image.height],
-                scale=frame["scale"], max_edge=max_edge, reason=reason,
-            )
+            try:
+                frame = _capture_raw(
+                    "CaptureWindow",
+                    [window["id"]],
+                    {
+                        "include-cursor": dbus.Boolean(include_cursor),
+                        "include-decoration": dbus.Boolean(True),
+                        "include-shadow": dbus.Boolean(False),
+                        "hide-caller-windows": dbus.Boolean(False),
+                    },
+                )
+            except BridgeError as exc:
+                if backend != "auto" or not _is_not_authorized(exc):
+                    raise
+            else:
+                image = _image_from_raw(frame)
+                origin, reason = _window_origin(window, image.width, image.height, frame["scale"])
+                return _finalize(
+                    image, path, backend="screenshot2", origin=origin, size=[image.width, image.height],
+                    scale=frame["scale"], max_edge=max_edge, reason=reason,
+                )
         if backend == "screenshot2":
             raise BridgeError(detail, "SCREENSHOT_NOT_AUTHORIZED")
 
@@ -634,22 +653,27 @@ def capture_area(
     if backend in ("auto", "screenshot2"):
         available, detail = screenshot2_status(refresh=refresh_authorization)
         if available:
-            frame = _capture_raw(
-                "CaptureArea",
-                [x, y, width, height],
-                {
-                    "include-cursor": dbus.Boolean(include_cursor),
-                    "hide-caller-windows": dbus.Boolean(False),
-                },
-            )
-            image = _image_from_raw(frame)
-            reason = ""
-            if abs(image.width - width) > 2 or abs(image.height - height) > 2:
-                reason = f"ScreenShot2 returned {image.width}x{image.height} for a {width}x{height} area"
-            return _finalize(
-                image, path, backend="screenshot2", origin=[x, y], size=[width, height],
-                scale=frame["scale"], max_edge=max_edge, reason=reason,
-            )
+            try:
+                frame = _capture_raw(
+                    "CaptureArea",
+                    [x, y, width, height],
+                    {
+                        "include-cursor": dbus.Boolean(include_cursor),
+                        "hide-caller-windows": dbus.Boolean(False),
+                    },
+                )
+            except BridgeError as exc:
+                if backend != "auto" or not _is_not_authorized(exc):
+                    raise
+            else:
+                image = _image_from_raw(frame)
+                reason = ""
+                if abs(image.width - width) > 2 or abs(image.height - height) > 2:
+                    reason = f"ScreenShot2 returned {image.width}x{image.height} for a {width}x{height} area"
+                return _finalize(
+                    image, path, backend="screenshot2", origin=[x, y], size=[width, height],
+                    scale=frame["scale"], max_edge=max_edge, reason=reason,
+                )
         if backend == "screenshot2":
             raise BridgeError(detail, "SCREENSHOT_NOT_AUTHORIZED")
 
