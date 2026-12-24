@@ -305,7 +305,7 @@ screen.
 The bridge also enables KDE's screen-off action when it starts serving, so a
 remote computer turns its display off while idle instead of leaving it lit
 between operations. `DSH_CU_SCREEN_OFF=off` leaves the desktop's power settings
-alone, and `DSH_CU_SCREEN_OFF_SEC` sets the idle timeout (default 60 seconds).
+alone, and `DSH_CU_SCREEN_OFF_SEC` sets the idle timeout (default 10 minutes).
 This applies to the AC, Battery and LowBattery PowerDevil profiles; outside a
 KDE session, or without `kwriteconfig6` or a running PowerDevil, it has no
 effect.
