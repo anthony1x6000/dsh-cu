@@ -1239,3 +1239,101 @@ class StatusHostNameTests(unittest.TestCase):
 
     def test_self_report_names_the_desktop_host(self) -> None:
         self.assertEqual(status._self_report()["hostname"], socket.gethostname())
+
+
+class ScreenshotFallbackAndHintTests(unittest.TestCase):
+    """Stale ScreenShot2 probes fall back to Spectacle, and errors give next steps."""
+
+    def test_auto_falls_back_to_spectacle_when_capture_raw_is_not_authorized(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as scratch:
+            def fake_spectacle(mode, output, include_cursor=False, extra=()):
+                Image.new("RGB", (64, 48), (10, 20, 30)).save(output, "PNG")
+                return output
+
+            with (
+                mock.patch.object(shot, "_workspace_geometry", return_value={"virtual": [0, 0, 64, 48]}),
+                mock.patch.object(shot, "screenshot2_status", return_value=(True, "ok")),
+                mock.patch.object(
+                    shot,
+                    "_capture_raw",
+                    side_effect=rpc.BridgeError("KWin refused (NoAuthorized)", "SCREENSHOT_NOT_AUTHORIZED"),
+                ),
+                mock.patch.object(shot, "_capture_spectacle", side_effect=fake_spectacle) as cap,
+            ):
+                result = shot.capture_workspace(save_to=f"{scratch}/ws.png", backend="auto", image_format="png")
+            self.assertEqual(result["backend"], "spectacle")
+            cap.assert_called_once()
+
+    def test_explicit_screenshot2_does_not_fall_back_on_not_authorized(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as scratch:
+            with (
+                mock.patch.object(shot, "_workspace_geometry", return_value={"virtual": [0, 0, 64, 48]}),
+                mock.patch.object(shot, "screenshot2_status", return_value=(True, "ok")),
+                mock.patch.object(
+                    shot,
+                    "_capture_raw",
+                    side_effect=rpc.BridgeError("KWin refused (NoAuthorized)", "SCREENSHOT_NOT_AUTHORIZED"),
+                ),
+                mock.patch.object(shot, "_capture_spectacle") as cap,
+            ):
+                with self.assertRaises(rpc.BridgeError) as ctx:
+                    shot.capture_workspace(save_to=f"{scratch}/ws.png", backend="screenshot2", image_format="png")
+            self.assertEqual(ctx.exception.code, "SCREENSHOT_NOT_AUTHORIZED")
+            cap.assert_not_called()
+
+    def test_spectacle_qt_platform_error_adds_display_hint(self) -> None:
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as scratch:
+            out = Path(scratch) / "shot.png"
+            failed = subprocess.CompletedProcess(
+                args=["spectacle"],
+                returncode=-6,
+                stdout="",
+                stderr='qt.qpa.plugin: Could not load the Qt platform plugin "wayland" in "" even though it was found.',
+            )
+            with (
+                mock.patch.object(shot, "_spectacle_binary", return_value="spectacle"),
+                mock.patch.object(shot, "spectacle_env", return_value={}),
+                mock.patch.object(subprocess, "run", return_value=failed),
+            ):
+                with self.assertRaises(rpc.BridgeError) as ctx:
+                    shot._capture_spectacle("-f", out)
+            self.assertIn("WAYLAND_DISPLAY", str(ctx.exception))
+            self.assertIn("screenshot2", str(ctx.exception))
+
+
+class RequireWindowHintTests(unittest.TestCase):
+    """A stale windowId error names the windows currently open."""
+
+    def test_require_window_lists_open_windows_on_miss(self) -> None:
+        from unittest import mock
+
+        from dsh_cu_bridge import kwin
+
+        open_windows = [
+            {"id": "{1111}", "resourceClass": "konsole", "caption": "Shell"},
+            {"id": "{2222}", "resourceClass": "firefox", "caption": "Docs"},
+        ]
+        with (
+            mock.patch.object(kwin, "find_window", return_value=None),
+            mock.patch.object(kwin, "list_windows", return_value=open_windows),
+        ):
+            with self.assertRaises(rpc.BridgeError) as ctx:
+                kwin.require_window(window_id="{dead}")
+        self.assertEqual(ctx.exception.code, "NO_SUCH_WINDOW")
+        message = str(ctx.exception)
+        self.assertIn("{1111}", message)
+        self.assertIn("konsole", message)
+        self.assertIn("{2222}", message)
+        self.assertIn("firefox", message)
