@@ -435,7 +435,7 @@ def require_window(window_id: str = "", app: str = "") -> dict[str, Any]:
         target = window_id or app
         hint = ""
         try:
-            current = list_windows()
+            current = windows()
             if current:
                 shown = ", ".join(
                     f"{w.get('id', '?')} ({w.get('app') or w.get('resourceName') or '?'}: {w.get('caption', '')[:40]})"

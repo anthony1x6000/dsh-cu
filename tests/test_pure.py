@@ -1327,7 +1327,7 @@ class RequireWindowHintTests(unittest.TestCase):
         ]
         with (
             mock.patch.object(kwin, "find_window", return_value=None),
-            mock.patch.object(kwin, "list_windows", return_value=open_windows),
+            mock.patch.object(kwin, "windows", return_value=open_windows),
         ):
             with self.assertRaises(rpc.BridgeError) as ctx:
                 kwin.require_window(window_id="{dead}")
