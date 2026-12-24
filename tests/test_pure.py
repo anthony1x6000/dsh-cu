@@ -1322,8 +1322,8 @@ class RequireWindowHintTests(unittest.TestCase):
         from dsh_cu_bridge import kwin
 
         open_windows = [
-            {"id": "{1111}", "resourceClass": "konsole", "caption": "Shell"},
-            {"id": "{2222}", "resourceClass": "firefox", "caption": "Docs"},
+            {"id": "{1111}", "app": "konsole", "caption": "Shell"},
+            {"id": "{2222}", "app": "firefox", "caption": "Docs"},
         ]
         with (
             mock.patch.object(kwin, "find_window", return_value=None),

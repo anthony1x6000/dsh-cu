@@ -433,8 +433,22 @@ def require_window(window_id: str = "", app: str = "") -> dict[str, Any]:
     window = find_window(window_id=window_id, app=app)
     if window is None:
         target = window_id or app
+        hint = ""
+        try:
+            current = list_windows()
+            if current:
+                shown = ", ".join(
+                    f"{w.get('id', '?')} ({w.get('app') or w.get('resourceName') or '?'}: {w.get('caption', '')[:40]})"
+                    for w in current[:8]
+                )
+                extra = f" (+{len(current) - 8} more)" if len(current) > 8 else ""
+                hint = f"; open windows: {shown}{extra}"
+            else:
+                hint = "; no open windows"
+        except Exception:
+            hint = ""
         raise BridgeError(
-            f"no window matches {target!r}",
+            f"no window matches {target!r}{hint}",
             "NO_SUCH_WINDOW" if window_id else "NO_MATCHING_WINDOW",
         )
     return window
