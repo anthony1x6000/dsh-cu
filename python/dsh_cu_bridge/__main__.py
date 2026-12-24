@@ -38,6 +38,10 @@ OPS: dict[str, Callable[[dict[str, Any]], Any]] = {}
 #: string fails the call instead of hanging it.
 DEFAULT_WAIT_MS = 15_000
 
+#: Hard ceiling for window waits on 90s RPC ops (`window.list`, `screenshot`),
+#: leaving headroom for the KWin query or screenshot capture after the wait.
+MAX_WAIT_MS = 75_000
+
 
 def op(name: str) -> Callable[[Callable[[dict[str, Any]], Any]], Callable[[dict[str, Any]], Any]]:
     """Register one operation under its wire name."""
@@ -104,15 +108,17 @@ def _await_window(wait_for: str, app: str, timeout_ms: int) -> float:
     per attempt to learn one fact, while this returns the moment the window
     appears.
     """
-    budget_ms = timeout_ms if timeout_ms > 0 else DEFAULT_WAIT_MS
+    requested_ms = timeout_ms if timeout_ms > 0 else DEFAULT_WAIT_MS
+    budget_ms = min(requested_ms, MAX_WAIT_MS)
     windows, waited_s = wait.poll_until(
         kwin.windows,
         lambda found: any(_window_matches(w, app=app, text=wait_for) for w in found),
         budget_ms / 1000.0,
     )
     if not any(_window_matches(w, app=app, text=wait_for) for w in windows):
+        cap_note = f" (capped from {requested_ms} ms to fit the RPC timeout)" if budget_ms < requested_ms else ""
         raise BridgeError(
-            f"no window matching {wait_for!r} appeared within {budget_ms} ms", "WINDOW_TIMEOUT"
+            f"no window matching {wait_for!r} appeared within {budget_ms} ms{cap_note}", "WINDOW_TIMEOUT"
         )
     return waited_s
 
