@@ -8,7 +8,7 @@ the next operation.
 
 This is a default, not a requirement: DSH_CU_SCREEN_OFF=off leaves the
 desktop's power settings alone, and DSH_CU_SCREEN_OFF_SEC changes the idle
-timeout (default 60 seconds). Desktops that lack kwriteconfig6 or a running
+timeout (default 10 minutes). Desktops that lack kwriteconfig6 or a running
 PowerDevil are left untouched.
 """
 
@@ -26,7 +26,7 @@ from . import wake
 IDLE_PROFILES = ("AC", "Battery", "LowBattery")
 
 #: How long the desktop waits for input before turning its display off.
-DEFAULT_TIMEOUT_SEC = 60
+DEFAULT_TIMEOUT_SEC = 600
 
 #: One hung config or D-Bus call must not stall the bridge's first request.
 SETUP_TIMEOUT_S = 2.0
@@ -39,7 +39,7 @@ def enabled(env: Mapping[str, str] | None = None) -> bool:
 
 
 def timeout_seconds(env: Mapping[str, str] | None = None) -> int:
-    """The configured idle timeout, falling back to the 60-second default."""
+    """The configured idle timeout, falling back to the 10-minute default."""
     source = os.environ if env is None else env
     raw = source.get("DSH_CU_SCREEN_OFF_SEC", "").strip()
     if not raw:

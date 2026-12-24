@@ -1135,7 +1135,7 @@ class IdleScreenOffTests(unittest.TestCase):
                     "--key", key, value,
                 ]
                 for profile in ("AC", "Battery", "LowBattery")
-                for key, value in (("TurnOffDisplayWhenIdle", "true"), ("TurnOffDisplayIdleTimeoutSec", "60"))
+                for key, value in (("TurnOffDisplayWhenIdle", "true"), ("TurnOffDisplayIdleTimeoutSec", "600"))
             ],
         )
         self.assertEqual(
@@ -1186,9 +1186,9 @@ class IdleScreenOffTests(unittest.TestCase):
         )
 
     def test_an_invalid_timeout_falls_back_to_the_default(self) -> None:
-        self.assertEqual(idle.timeout_seconds({"DSH_CU_SCREEN_OFF_SEC": "soon"}), 60)
-        self.assertEqual(idle.timeout_seconds({"DSH_CU_SCREEN_OFF_SEC": "-5"}), 60)
-        self.assertEqual(idle.timeout_seconds({"DSH_CU_SCREEN_OFF_SEC": "0"}), 60)
+        self.assertEqual(idle.timeout_seconds({"DSH_CU_SCREEN_OFF_SEC": "soon"}), 600)
+        self.assertEqual(idle.timeout_seconds({"DSH_CU_SCREEN_OFF_SEC": "-5"}), 600)
+        self.assertEqual(idle.timeout_seconds({"DSH_CU_SCREEN_OFF_SEC": "0"}), 600)
 
     def test_disabled_environment_leaves_the_desktop_alone(self) -> None:
         calls: list[list[str]] = []
