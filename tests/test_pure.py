@@ -1352,3 +1352,25 @@ class RequireWindowHintTests(unittest.TestCase):
         self.assertIn("konsole", message)
         self.assertIn("{2222}", message)
         self.assertIn("firefox", message)
+
+
+class AwaitWindowBudgetTests(unittest.TestCase):
+    """Window waits are capped under the RPC timeout so callers get WINDOW_TIMEOUT."""
+
+    def test_await_window_caps_huge_timeout_below_rpc_limit(self) -> None:
+        from unittest import mock
+
+        from dsh_cu_bridge import __main__ as bridge
+
+        seen: list[float] = []
+
+        def fake_poll(probe, pred, budget_s):
+            seen.append(budget_s)
+            return [], budget_s
+
+        with mock.patch.object(wait, "poll_until", side_effect=fake_poll):
+            with self.assertRaises(rpc.BridgeError) as ctx:
+                bridge._await_window("MissingApp", "", 999_000)
+        self.assertEqual(ctx.exception.code, "WINDOW_TIMEOUT")
+        self.assertEqual(seen, [bridge.MAX_WAIT_MS / 1000.0])
+        self.assertIn("capped", str(ctx.exception))
