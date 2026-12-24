@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -195,7 +196,10 @@ def screenshot2_status(refresh: bool = False) -> tuple[bool, str]:
         return _authorization
     except dbus.DBusException as exc:
         if _is_no_authorized(exc):
-            _authorization = (False, authorize_hint())
+            spectacle_ok = bool(shutil.which("spectacle")) and bool(
+                os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")
+            )
+            _authorization = (False, authorize_hint(spectacle_ok=spectacle_ok))
         else:
             _authorization = (False, f"ScreenShot2 probe failed: {exc}")
         return _authorization
@@ -203,14 +207,28 @@ def screenshot2_status(refresh: bool = False) -> tuple[bool, str]:
     return _authorization
 
 
-def authorize_hint() -> str:
+def _compress_qt_detail(text: str) -> str:
+    """Drop Qt's verbose available-platform-plugin list so the root error stays visible."""
+    return re.sub(
+        r"\s*Available platform plugins are:[^.]*\.?",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+
+
+def authorize_hint(spectacle_ok: bool = True) -> str:
     """The actionable explanation for a refused ScreenShot2 call."""
+    tail = (
+        "or keep using the Spectacle backend."
+        if spectacle_ok
+        else "Spectacle is also unavailable in this environment."
+    )
     return (
         "KWin refused the screenshot (org.kde.KWin.ScreenShot2.Error.NoAuthorized). "
         "ScreenShot2 is a restricted interface: the calling executable must be named by a "
         ".desktop file declaring X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2. "
-        "Run tools/authorize-screenshot.sh (shipped in this plugin) to install that grant, "
-        "or keep using the Spectacle backend."
+        f"Run tools/authorize-screenshot.sh (shipped in this plugin) to install that grant, {tail}"
     )
 
 
@@ -296,7 +314,7 @@ def _capture_spectacle(mode: str, output: Path, include_cursor: bool = False, ex
             "SCREENSHOT_TIMEOUT",
         ) from exc
     if not output.is_file() or output.stat().st_size == 0:
-        detail = (completed.stderr or completed.stdout or "").strip()[-300:]
+        detail = _compress_qt_detail((completed.stderr or completed.stdout or "").strip())[-300:]
         hint = ""
         if not session.writable(session.config_home()):
             hint = (
