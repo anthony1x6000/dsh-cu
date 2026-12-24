@@ -145,20 +145,34 @@ def probe(refresh_screenshot_authorization: bool = False) -> dict[str, Any]:
     elif not input_report.get("libei"):
         hints.append("libei is missing: install it (Debian/Ubuntu: libei1) for input injection.")
 
+    spectacle_bin = shutil.which("spectacle")
+    has_display = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+    spectacle_ok = bool(spectacle_bin) and has_display
     screenshot_report: dict[str, Any] = {
-        "spectacle": bool(shutil.which("spectacle")),
+        "spectacle": spectacle_ok,
         "spectacleVersion": _package_version("spectacle"),
     }
+    if spectacle_bin and not has_display:
+        screenshot_report["spectacleDetail"] = (
+            "Spectacle is installed but neither WAYLAND_DISPLAY nor DISPLAY is set."
+        )
     try:
         available, detail = shot.screenshot2_status(refresh=refresh_screenshot_authorization)
         screenshot_report["screenShot2"] = available
         if not available:
+            if not spectacle_ok:
+                detail = detail.replace(
+                    ", or keep using the Spectacle backend.",
+                    ", Spectacle is also unavailable in this environment.",
+                )
             screenshot_report["screenShot2Detail"] = detail
-            if not screenshot_report["spectacle"]:
+            if not spectacle_ok:
                 hints.append("No screenshot backend: neither ScreenShot2 authorization nor Spectacle.")
     except Exception as exc:  # noqa: BLE001
         screenshot_report["screenShot2"] = False
         screenshot_report["screenShot2Detail"] = str(exc)
+        if not spectacle_ok:
+            hints.append("No screenshot backend: neither ScreenShot2 authorization nor Spectacle.")
 
     accessibility_report: dict[str, Any] = {"available": False}
     try:

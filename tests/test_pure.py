@@ -1312,6 +1312,21 @@ class ScreenshotFallbackAndHintTests(unittest.TestCase):
             self.assertIn("WAYLAND_DISPLAY", str(ctx.exception))
             self.assertIn("screenshot2", str(ctx.exception))
 
+    def test_qt_plugin_list_is_compressed_in_spectacle_error(self) -> None:
+        noisy = (
+            'qt.qpa.plugin: Could not load the Qt platform plugin "wayland" in "" even though it was found. '
+            "Available platform plugins are: eglfs, linuxfb, minimal, minimalegl, offscreen, vnc, wayland-egl, wayland, xcb."
+        )
+        compressed = shot._compress_qt_detail(noisy)
+        self.assertNotIn("eglfs", compressed)
+        self.assertIn("Qt platform plugin", compressed)
+
+    def test_authorize_hint_omits_spectacle_when_unavailable(self) -> None:
+        hint = shot.authorize_hint(spectacle_ok=False)
+        self.assertNotIn("keep using the Spectacle backend", hint)
+        self.assertIn("authorize-screenshot.sh", hint)
+        self.assertIn("keep using the Spectacle backend", shot.authorize_hint(spectacle_ok=True))
+
 
 class RequireWindowHintTests(unittest.TestCase):
     """A stale windowId error names the windows currently open."""
