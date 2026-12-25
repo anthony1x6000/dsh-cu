@@ -1374,3 +1374,67 @@ class AwaitWindowBudgetTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "WINDOW_TIMEOUT")
         self.assertEqual(seen, [bridge.MAX_WAIT_MS / 1000.0])
         self.assertIn("capped", str(ctx.exception))
+
+
+class WaylandEnvAndWindowHintTests(unittest.TestCase):
+    """Detect Wayland sockets for Spectacle, keep error starts intact, and explain empty filtered lists."""
+
+    def test_wayland_env_detects_socket_when_env_is_missing(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as scratch:
+            sock = Path(scratch) / "wayland-0"
+            sock.touch()
+            overrides = shot.wayland_env(env={}, runtime_dir=Path(scratch))
+            self.assertEqual(overrides["XDG_RUNTIME_DIR"], scratch)
+            self.assertEqual(overrides["WAYLAND_DISPLAY"], "wayland-0")
+            self.assertEqual(overrides["QT_QPA_PLATFORM"], "wayland")
+
+    def test_wayland_env_preserves_existing_display_vars(self) -> None:
+        overrides = shot.wayland_env(
+            env={"XDG_RUNTIME_DIR": "/run/user/42", "WAYLAND_DISPLAY": "wayland-7", "QT_QPA_PLATFORM": "xcb"}
+        )
+        self.assertEqual(overrides, {})
+
+    def test_spectacle_error_keeps_start_instead_of_chopping_front(self) -> None:
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as scratch:
+            out = Path(scratch) / "shot.png"
+            prefix = "qt.qpa.plugin: Could not load the Qt platform plugin \"wayland\" in \"\" even though it was found."
+            failed = subprocess.CompletedProcess(
+                args=["spectacle"],
+                returncode=-6,
+                stdout="",
+                stderr=f"{prefix} " + ("x" * 400),
+            )
+            with (
+                mock.patch.object(shot, "_spectacle_binary", return_value="spectacle"),
+                mock.patch.object(shot, "spectacle_env", return_value={}),
+                mock.patch.object(shot, "wayland_env", return_value={}),
+                mock.patch.object(subprocess, "run", return_value=failed),
+            ):
+                with self.assertRaises(rpc.BridgeError) as ctx:
+                    shot._capture_spectacle("-f", out)
+            self.assertIn("Could not load the Qt platform plugin", str(ctx.exception))
+
+    def test_window_list_hints_when_all_windows_were_filtered_out(self) -> None:
+        from unittest import mock
+
+        from dsh_cu_bridge import __main__ as bridge
+
+        special_only = [
+            _window(id="{dock1}", kind="dock", app="plasmashell", caption="Plasma"),
+            _window(id="{desk1}", kind="desktop", app="plasmashell", caption="Desktop"),
+        ]
+        with (
+            mock.patch.object(kwin, "windows", return_value=special_only),
+            mock.patch.object(kwin, "outputs", return_value={"virtual": [0, 0, 1920, 1080], "screens": []}),
+        ):
+            result = bridge.op_window_list({})
+        self.assertEqual(result["count"], 0)
+        self.assertEqual(result["totalWindows"], 2)
+        self.assertIn("hint", result)
+        self.assertIn("includeSpecial", result["hint"])
