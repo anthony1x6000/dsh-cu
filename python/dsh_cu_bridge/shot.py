@@ -295,6 +295,32 @@ def spectacle_env() -> dict[str, str]:
     )
 
 
+def wayland_env(
+    env: dict[str, str] | None = None,
+    runtime_dir: Path | None = None,
+) -> dict[str, str]:
+    """Detect a Wayland socket when the process env omits display variables."""
+    current = os.environ if env is None else env
+    overrides: dict[str, str] = {}
+    runtime_text = current.get("XDG_RUNTIME_DIR", "")
+    runtime = runtime_dir if runtime_dir is not None else (
+        Path(runtime_text) if runtime_text else Path(f"/run/user/{os.getuid()}")
+    )
+    if not current.get("WAYLAND_DISPLAY") and runtime.is_dir():
+        sockets = sorted(
+            entry.name for entry in runtime.iterdir()
+            if entry.name.startswith("wayland-") and not entry.name.endswith(".lock")
+        )
+        if sockets:
+            if not runtime_text:
+                overrides["XDG_RUNTIME_DIR"] = str(runtime)
+            overrides["WAYLAND_DISPLAY"] = sockets[0]
+    has_wayland = bool(current.get("WAYLAND_DISPLAY") or overrides.get("WAYLAND_DISPLAY"))
+    if has_wayland and not current.get("QT_QPA_PLATFORM"):
+        overrides["QT_QPA_PLATFORM"] = "wayland"
+    return overrides
+
+
 def _capture_spectacle(mode: str, output: Path, include_cursor: bool = False, extra: tuple[str, ...] = ()) -> Path:
     """Capture with Spectacle in background mode; ``mode`` is an argv fragment."""
     binary = _spectacle_binary()
@@ -302,7 +328,8 @@ def _capture_spectacle(mode: str, output: Path, include_cursor: bool = False, ex
     if include_cursor:
         argv.insert(1, "-p")
     overrides = spectacle_env()
-    env = {**os.environ, **overrides}
+    display_overrides = wayland_env()
+    env = {**os.environ, **display_overrides, **overrides}
     try:
         completed = subprocess.run(
             argv, capture_output=True, text=True, timeout=SPECTACLE_TIMEOUT_S, check=False, env=env
@@ -314,7 +341,7 @@ def _capture_spectacle(mode: str, output: Path, include_cursor: bool = False, ex
             "SCREENSHOT_TIMEOUT",
         ) from exc
     if not output.is_file() or output.stat().st_size == 0:
-        detail = _compress_qt_detail((completed.stderr or completed.stdout or "").strip())[-300:]
+        detail = _compress_qt_detail((completed.stderr or completed.stdout or "").strip())[:300]
         hint = ""
         if not session.writable(session.config_home()):
             hint = (

@@ -159,7 +159,7 @@ def op_window_list(args: dict[str, Any]) -> dict[str, Any]:
         topology = kwin.outputs()
     except BridgeError:
         topology = None
-    result = {
+    result: dict[str, Any] = {
         "windows": selected,
         "count": len(selected),
         "totalWindows": len(windows),
@@ -167,6 +167,17 @@ def op_window_list(args: dict[str, Any]) -> dict[str, Any]:
         "outputs": topology["screens"] if topology else None,
         "activeWindowId": next((w["id"] for w in windows if w["active"]), None),
     }
+    if not selected and windows:
+        if app or caption or wait_for:
+            result["hint"] = (
+                f"0 of {len(windows)} windows matched the filter; try broadening or clearing app/caption/waitFor"
+                + (" (or pass includeSpecial=true for dock/desktop/notification windows)." if not include_special else ".")
+            )
+        else:
+            result["hint"] = (
+                f"All {len(windows)} windows were filtered out as special or popup windows; "
+                "pass includeSpecial=true and includePopups=true to see them."
+            )
     if wait_for:
         result["waitedMs"] = wait.millis(waited_s)
     return result

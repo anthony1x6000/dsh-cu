@@ -146,12 +146,19 @@ def probe(refresh_screenshot_authorization: bool = False) -> dict[str, Any]:
         hints.append("libei is missing: install it (Debian/Ubuntu: libei1) for input injection.")
 
     spectacle_bin = shutil.which("spectacle")
-    has_display = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+    detected_display = shot.wayland_env()
+    has_display = bool(
+        os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("DISPLAY")
+        or detected_display.get("WAYLAND_DISPLAY")
+    )
     spectacle_ok = bool(spectacle_bin) and has_display
     screenshot_report: dict[str, Any] = {
         "spectacle": spectacle_ok,
         "spectacleVersion": _package_version("spectacle"),
     }
+    if detected_display.get("WAYLAND_DISPLAY"):
+        screenshot_report["detectedWaylandDisplay"] = detected_display["WAYLAND_DISPLAY"]
     if spectacle_bin and not has_display:
         screenshot_report["spectacleDetail"] = (
             "Spectacle is installed but neither WAYLAND_DISPLAY nor DISPLAY is set."
